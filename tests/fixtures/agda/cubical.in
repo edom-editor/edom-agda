@@ -1,0 +1,5 @@
+IOTCM "/proj/Cub.agda" NonInteractive Indirect (Cmd_load "/proj/Cub.agda" [])
+IOTCM "/proj/Cub.agda" None Indirect (Cmd_goal_type_context Simplified 0 noRange "")
+IOTCM "/proj/Cub.agda" NonInteractive Indirect (Cmd_goal_type_context_infer Simplified 0 (intervalsToRange (Just (mkAbsolute "/proj/Cub.agda")) [Interval () (Pn () 179 8 18) (Pn () 193 8 32)]) "p (primINeg i)")
+IOTCM "/proj/Cub.agda" NonInteractive Indirect (Cmd_goal_type_context_check Simplified 0 (intervalsToRange (Just (mkAbsolute "/proj/Cub.agda")) [Interval () (Pn () 179 8 18) (Pn () 193 8 32)]) "p (primINeg i)")
+IOTCM "/proj/Cub.agda" NonInteractive Indirect (Cmd_goal_type_context_infer Simplified 1 (intervalsToRange (Just (mkAbsolute "/proj/Cub.agda")) [Interval () (Pn () 267 11 27) (Pn () 268 11 28)]) "x")

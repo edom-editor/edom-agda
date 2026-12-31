@@ -1,0 +1,4 @@
+IOTCM "/proj/Rich.agda" NonInteractive Indirect (Cmd_load "/proj/Rich.agda" [])
+IOTCM "/proj/Rich.agda" NonInteractive Indirect (Cmd_load "/proj/Rich.agda" [])
+IOTCM "/proj/Rich.agda" NonInteractive Indirect (Cmd_goal_type_context_infer Simplified 0 (intervalsToRange (Just (mkAbsolute "/proj/Rich.agda")) [Interval () (Pn () 394 23 13) (Pn () 401 23 20)]) " snd p ")
+IOTCM "/proj/Rich.agda" NonInteractive Indirect (Cmd_metas AsIs)

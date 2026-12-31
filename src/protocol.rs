@@ -1,21 +1,32 @@
-//! Agda's `--interaction-json` protocol: the commands edom sends (`IOTCM` lines, the same
-//! command language the Emacs mode speaks), the replies split into lines and parsed into
-//! [`Response`]s, and the texts of the information window made from them.
+//! Agda's Emacs protocol, `agda --interaction`, as agda2-mode speaks it: the commands edom
+//! sends (`IOTCM` lines), and what Agda prints back, split into lines and read as Lisp data
+//! into [`Reply`]s. Nothing Agda prints is evaluated: each line is read with the elisp data
+//! reader and taken apart by the names of the functions agda2-mode would call
+//! (`agda2-info-action`, `agda2-goals-action`, ...), as `agda2-exec-response` checks them
+//! against their declared argument types before it applies them.
 //!
-//! Agda prints `JSON> ` when it waits for a command, then one JSON object per line for each
-//! reply. The reader runs on a thread of the Agda process's own: it splits lines, parses
-//! JSON with serde_json and builds the texts, so the editor's thread only applies them.
+//! Agda prints `Agda2> ` when it waits for a command, then one Lisp form per line for each
+//! response (`Agda.Interaction.EmacsTop`). A form `((last . N) . FORM)` is run after the
+//! prompt, the lowest `N` first (agda2-mode's `agda2-run-last-commands`). The texts of the
+//! information buffer are Agda's own, with the annotations it sends for them.
+//!
+//! The reader runs on a thread of the Agda process's own: it splits lines, reads them, and
+//! takes in the highlighting files Agda names (`agda2-highlight-load-and-delete-action`), so
+//! the editor's thread only applies them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use serde_json::Value as Json;
+use edom_api::elisp::{read_all, Sexp};
 
-/// The prompt Agda prints when it is ready for a command.
-pub(crate) const PROMPT: &str = "JSON> ";
+/// The prompt Agda prints when it is ready for a command (agda2-mode's
+/// `agda2-output-prompt`).
+pub(crate) const PROMPT: &str = "Agda2> ";
 
 /// A Haskell string literal of `s`, as Agda's command parser reads it: quotes, backslashes
-/// and control characters escaped, and non-ASCII characters as `\xNNNN\&`, as agda2-mode
-/// writes them.
+/// and control characters escaped, and non-ASCII characters as `\xNNNN\&`, as agda2-mode's
+/// `agda2-string-quote` writes them. agda2-mode leaves control characters other than a line
+/// break as they are; here they are escaped too (`\t`, `\r`, `\NN\&`), which Agda reads as
+/// the same characters, so that one command is always one line (spec R51).
 pub(crate) fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -61,10 +72,18 @@ pub(crate) fn range(file: &str, span: Option<(Pn, Pn)>) -> String {
     }
 }
 
-/// One command line: `IOTCM "file" <highlighting level> Direct (<command>)`.
+/// One command line, as agda2-mode's `agda2-go` writes it: `IOTCM "file" <highlighting
+/// level> Indirect (<command>)`. `Indirect` lets Agda put large highlighting in a temporary
+/// file rather than in one line of its output.
 pub(crate) fn iotcm(file: &str, highlight: bool, command: &str) -> String {
     let level = if highlight { "NonInteractive" } else { "None" };
-    format!("IOTCM {} {level} Direct ({command})\n", quote(file))
+    iotcm_level(file, level, command)
+}
+
+/// [`iotcm`] at highlighting level `level`: `None`, `NonInteractive` or `Interactive`, as
+/// agda2-mode's `agda2-highlight-level` gives it.
+pub(crate) fn iotcm_level(file: &str, level: &str, command: &str) -> String {
+    format!("IOTCM {} {level} Indirect ({command})\n", quote(file))
 }
 
 /// What came out of Agda, split.
@@ -72,12 +91,14 @@ pub(crate) fn iotcm(file: &str, highlight: bool, command: &str) -> String {
 pub(crate) enum Line {
     /// It is ready for the next command.
     Prompt,
-    Json(String),
+    /// One line of output: a response, or something that is not one.
+    Text(String),
     /// A line over the limit was dropped, up to its next line break (spec R41).
     TooLong,
 }
 
-/// The longest line of Agda's output kept, in bytes (spec R41).
+/// The longest line of Agda's output kept, in bytes (spec R41); also the largest
+/// highlighting file read.
 pub(crate) const MAX_LINE: usize = 256 * 1024 * 1024;
 
 /// Splits what Agda prints into prompts and lines.
@@ -147,495 +168,474 @@ impl Lines {
             let line: String = self.carry.drain(..=newline).collect();
             let line = line.trim();
             if !line.is_empty() {
-                out.push(Line::Json(line.to_owned()));
+                out.push(Line::Text(line.to_owned()));
             }
         }
         out
     }
 }
 
-/// One stretch of highlighting: characters `start..end` of the file (from 0), its aspects
-/// and where what it names is defined.
+/// One annotation Agda sends, as annotation.el's `annotation-load` takes it: `(START END
+/// ASPECTS [TOKEN-BASED [NOTE [(FILE . POSITION)]]])`. Of the file's highlighting, `start`
+/// and `end` are buffer positions (from 1, `end` excluded); of a text for the information
+/// buffer, offsets into that text (from 0). The aspects are Agda's names (`keyword`,
+/// `function`, `unsolvedmeta`, ...); `url` is the link of an aspect list `(url "...")`,
+/// which Agda gives the names of its warnings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Highlight {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    pub(crate) atoms: Vec<String>,
-    pub(crate) site: Option<(PathBuf, usize)>,
+pub struct Annotation {
+    pub start: usize,
+    pub end: usize,
+    pub aspects: Vec<String>,
+    pub url: Option<String>,
+    /// Whether it is token-based highlighting (from the lexer, not the type checker).
+    pub token_based: bool,
+    /// The note Agda attaches (shown as a help text by agda2-mode), if any.
+    pub note: Option<String>,
+    /// Where what it names is defined: the file, and the position in it (from 1).
+    pub site: Option<(PathBuf, usize)>,
 }
 
-/// What a give did to the goal.
+/// What a give did to the goal (`agda2-give-action`'s second argument).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Given {
-    /// Keep the goal's text, in parentheses if `true`.
-    Keep(bool),
+    /// Keep the goal's text, in parentheses (`'paren`).
+    Paren,
+    /// Keep the goal's text as it is (`'no-paren`, or nil).
+    NoParen,
     /// Replace it by this.
     Text(String),
 }
 
-/// One reply of Agda's.
+/// One response of Agda's, by the agda2-mode function it calls.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Response {
+    /// The prompt: Agda is ready for the next command.
     Ready,
-    Highlighting {
-        items: Vec<Highlight>,
-    },
-    ClearHighlighting,
-    Status {
-        checked: bool,
-        implicit: bool,
-        irrelevant: bool,
-    },
-    RunningInfo(String),
-    ClearRunningInfo,
-    /// Something for the information window.
+    /// `agda2-status-action`: `Checked`, `ShowImplicit`, `ShowIrrelevant`, those that hold.
+    Status(Vec<String>),
+    /// `agda2-info-action` (and `-and-copy`, `copy`): show `text` under `title` in the
+    /// information buffer, after what it shows if `append`.
     Info {
         title: String,
         text: String,
-        error: bool,
+        append: bool,
+        annotations: Vec<Annotation>,
+        copy: bool,
     },
-    InteractionPoints(Vec<u64>),
-    Give {
-        goal: u64,
-        given: Given,
+    /// `agda2-verbose`: debug output, appended to `*Agda debug*`.
+    Verbose {
+        text: String,
+        annotations: Vec<Annotation>,
     },
+    /// `agda2-highlight-add-annotations`, or a highlighting file read: the file's
+    /// highlighting. `remove`: Agda asks that the token-based highlighting be replaced.
+    Highlight {
+        remove: bool,
+        items: Vec<Annotation>,
+    },
+    /// `agda2-highlight-load-and-delete-action`: the highlighting is in this file. The
+    /// reader thread takes it in ([`take_highlighting_file`]) before the editor sees it.
+    HighlightFile(PathBuf),
+    /// `agda2-highlight-clear`: remove the highlighting (only the token-based, if
+    /// `token_based`).
+    ClearHighlighting { token_based: bool },
+    /// `agda2-goals-action`: the goals' numbers, in the order of the holes in the text.
+    Goals(Vec<u64>),
+    /// `agda2-give-action`.
+    Give { goal: u64, given: Given },
+    /// `agda2-make-case-action` (`-extendlam`): replace the clause of the goal the command
+    /// ran on (of the extended lambda) by `clauses`, and load again.
     MakeCase {
-        goal: u64,
         extended_lambda: bool,
         clauses: Vec<String>,
     },
+    /// `agda2-solveAll-action`: each goal and its solution.
     SolveAll(Vec<(u64, String)>),
-    JumpToError {
-        file: PathBuf,
-        position: usize,
-    },
-    DoneAborting,
-    DoneExiting,
-    /// A line that is not JSON, or a reply this front end does not know.
+    /// `agda2-solve-action`: put `text` in the goal and give it.
+    Solve { goal: u64, text: String },
+    /// `agda2-maybe-goto`: point to this position (from 1) of the file, if a buffer visits
+    /// it.
+    Goto { file: PathBuf, position: usize },
+    /// `agda2-abort-done`.
+    AbortDone,
+    /// `agda2-exit-done`.
+    ExitDone,
+    /// A line that is not one form, or a response this front end does not know, or not of
+    /// the arguments that function takes; ignored, as agda2-mode ignores what it cannot read
+    /// and refuses a function it does not know.
     Other(String),
 }
 
-fn s<'a>(v: &'a Json, key: &str) -> &'a str {
-    v.get(key).and_then(Json::as_str).unwrap_or("")
+/// A response, and its priority when Agda tagged it to run after the prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Reply {
+    pub(crate) last: Option<i64>,
+    pub(crate) response: Response,
 }
 
-fn goal_id(v: &Json) -> u64 {
-    match v.get("interactionPoint") {
-        Some(Json::Number(n)) => n.as_u64().unwrap_or(0),
-        Some(ip) => ip.get("id").and_then(Json::as_u64).unwrap_or(0),
-        None => 0,
+impl Reply {
+    pub(crate) fn now(response: Response) -> Reply {
+        Reply {
+            last: None,
+            response,
+        }
     }
 }
 
-fn items<'a>(v: &'a Json, key: &str) -> &'a [Json] {
-    v.get(key)
-        .and_then(Json::as_array)
-        .map_or(&[][..], Vec::as_slice)
+/// `(a . (b c))` as `(a b c)`: a list whose tail is a list is that one list.
+fn flatten(form: Sexp) -> Sexp {
+    match form {
+        Sexp::List(mut items, Some(tail)) => match flatten(*tail) {
+            Sexp::List(more, rest) => {
+                items.extend(more);
+                Sexp::List(items, rest)
+            }
+            tail => Sexp::List(items, Some(Box::new(tail))),
+        },
+        other => other,
+    }
 }
 
-/// Parse one line Agda printed.
-pub(crate) fn parse(line: &str) -> Response {
-    let Ok(v) = serde_json::from_str::<Json>(line) else {
-        return Response::Other(line.to_owned());
+/// `form` without a `quote` around it, as `agda2-exec-response` takes its arguments.
+fn unquoted(form: &Sexp) -> &Sexp {
+    match form {
+        Sexp::List(items, None) => match items.as_slice() {
+            [Sexp::Sym(q), inner] if q == "quote" => inner,
+            _ => form,
+        },
+        _ => form,
+    }
+}
+
+fn nil(form: &Sexp) -> bool {
+    matches!(form, Sexp::Sym(s) if s == "nil")
+        || matches!(form, Sexp::List(items, None) if items.is_empty())
+}
+
+/// A proper list's items; nil is the empty list.
+fn list(form: &Sexp) -> Option<&[Sexp]> {
+    if nil(form) {
+        return Some(&[]);
+    }
+    match form {
+        Sexp::List(items, None) => Some(items),
+        _ => None,
+    }
+}
+
+fn string(form: &Sexp) -> Option<String> {
+    match form {
+        Sexp::Str(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn int(form: &Sexp) -> Option<i64> {
+    match form {
+        Sexp::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn natural(form: &Sexp) -> Option<usize> {
+    usize::try_from(int(form)?).ok()
+}
+
+fn goal(form: &Sexp) -> Option<u64> {
+    u64::try_from(int(form)?).ok()
+}
+
+/// One annotation, `(START END ASPECTS [TOKEN-BASED [NOTE [(FILE . POSITION)]]])`.
+pub(crate) fn annotation(form: &Sexp) -> Option<Annotation> {
+    let items = list(unquoted(form))?;
+    let [start, end, aspects, rest @ ..] = items else {
+        return None;
     };
-    match s(&v, "kind") {
-        "HighlightingInfo" => {
-            let info = v.get("info").unwrap_or(&Json::Null);
-            let items = items(info, "payload")
-                .iter()
-                .filter_map(|item| {
-                    let range = item.get("range")?.as_array()?;
-                    let from = range.first()?.as_u64()? as usize;
-                    let to = range.get(1)?.as_u64()? as usize;
-                    let atoms = items(item, "atoms")
-                        .iter()
-                        .filter_map(|a| a.as_str().map(str::to_owned))
-                        .collect();
-                    let site = item.get("definitionSite").and_then(|site| {
-                        let file = site.get("filepath")?.as_str()?;
-                        let position = site.get("position")?.as_u64()? as usize;
-                        Some((PathBuf::from(file), position))
-                    });
-                    Some(Highlight {
-                        start: from.saturating_sub(1),
-                        end: to.saturating_sub(1),
-                        atoms,
-                        site,
-                    })
-                })
-                .collect();
-            Response::Highlighting { items }
+    let mut names = Vec::new();
+    let mut url = None;
+    for aspect in list(aspects)? {
+        match aspect {
+            Sexp::Sym(name) => names.push(name.clone()),
+            Sexp::Str(link) => url = Some(link.clone()),
+            _ => return None,
         }
-        "ClearHighlighting" => Response::ClearHighlighting,
-        "Status" => {
-            let status = v.get("status").unwrap_or(&Json::Null);
-            let flag = |k: &str| status.get(k).and_then(Json::as_bool).unwrap_or(false);
-            Response::Status {
-                checked: flag("checked"),
-                implicit: flag("showImplicitArguments"),
-                irrelevant: flag("showIrrelevantArguments"),
+    }
+    if names.first().is_some_and(|n| n == "url") && url.is_some() {
+        names.remove(0);
+    }
+    let note = rest.get(1).filter(|n| !nil(n));
+    let site = rest.get(2).filter(|s| !nil(s));
+    Some(Annotation {
+        start: natural(start)?,
+        end: natural(end)?,
+        aspects: names,
+        url,
+        token_based: rest.first().is_some_and(|t| !nil(t)),
+        note: match note {
+            Some(note) => Some(string(note)?),
+            None => None,
+        },
+        site: match site {
+            Some(Sexp::List(file, Some(position))) => match file.as_slice() {
+                [Sexp::Str(file)] => Some((PathBuf::from(file), natural(position)?)),
+                _ => return None,
+            },
+            Some(_) => return None,
+            None => None,
+        },
+    })
+}
+
+fn annotations(forms: &[Sexp]) -> Option<Vec<Annotation>> {
+    forms.iter().map(annotation).collect()
+}
+
+/// The arguments of a response, unquoted, if there are at least `min` and at most `max`.
+fn args(items: &[Sexp], min: usize, max: usize) -> Option<Vec<&Sexp>> {
+    (min..=max)
+        .contains(&items.len())
+        .then(|| items.iter().map(unquoted).collect())
+}
+
+/// The response `head` called with `items`, or `None` when they are not the arguments that
+/// function takes.
+fn response(head: &str, items: &[Sexp]) -> Option<Response> {
+    Some(match head {
+        "agda2-status-action" => {
+            let [status] = args(items, 1, 1)?[..] else {
+                return None;
+            };
+            Response::Status(
+                string(status)?
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        }
+        "agda2-info-action" | "agda2-info-action-and-copy" => {
+            let copy = head == "agda2-info-action-and-copy";
+            let all = args(items, 2, usize::MAX)?;
+            let rest: &[Sexp] = items.get(3..).unwrap_or(&[]);
+            if copy && !rest.is_empty() {
+                return None;
             }
-        }
-        "RunningInfo" => Response::RunningInfo(s(&v, "message").to_owned()),
-        "ClearRunningInfo" => Response::ClearRunningInfo,
-        "DisplayInfo" => {
-            let info = v.get("info").unwrap_or(&Json::Null);
-            let (title, text) = display_info(info);
             Response::Info {
-                error: s(info, "kind") == "Error",
-                title,
-                text,
+                title: string(all[0])?,
+                text: string(all[1])?,
+                append: all.get(2).is_some_and(|a| !nil(a)),
+                annotations: annotations(rest)?,
+                copy,
             }
         }
-        "InteractionPoints" => Response::InteractionPoints(
-            items(&v, "interactionPoints")
-                .iter()
-                .filter_map(|ip| ip.get("id").and_then(Json::as_u64).or_else(|| ip.as_u64()))
-                .collect(),
-        ),
-        "GiveAction" => {
-            let result = v.get("giveResult").unwrap_or(&Json::Null);
-            let given = match result.get("str").and_then(Json::as_str) {
-                Some(text) => Given::Text(text.to_owned()),
-                None => Given::Keep(result.get("paren").and_then(Json::as_bool) == Some(true)),
+        "agda2-verbose" => {
+            let all = args(items, 1, usize::MAX)?;
+            Response::Verbose {
+                text: string(all[0])?,
+                annotations: annotations(&items[1..])?,
+            }
+        }
+        "agda2-highlight-add-annotations" => {
+            let all = args(items, 1, usize::MAX)?;
+            Response::Highlight {
+                remove: !nil(all[0]),
+                items: annotations(&items[1..])?,
+            }
+        }
+        "agda2-highlight-load-and-delete-action" => {
+            let [file] = args(items, 1, 1)?[..] else {
+                return None;
+            };
+            Response::HighlightFile(PathBuf::from(string(file)?))
+        }
+        "agda2-highlight-clear" => {
+            let all = args(items, 0, 1)?;
+            Response::ClearHighlighting {
+                token_based: all.first().is_some_and(|t| !nil(t)),
+            }
+        }
+        "agda2-goals-action" => {
+            let [goals] = args(items, 1, 1)?[..] else {
+                return None;
+            };
+            Response::Goals(list(goals)?.iter().map(goal).collect::<Option<_>>()?)
+        }
+        "agda2-give-action" => {
+            let [id, given] = args(items, 2, 2)?[..] else {
+                return None;
+            };
+            let given = match given {
+                Sexp::Str(text) => Given::Text(text.clone()),
+                Sexp::Sym(s) if s == "paren" => Given::Paren,
+                Sexp::Sym(s) if s == "no-paren" => Given::NoParen,
+                g if nil(g) => Given::NoParen,
+                _ => return None,
             };
             Response::Give {
-                goal: goal_id(&v),
+                goal: goal(id)?,
                 given,
             }
         }
-        "MakeCase" => Response::MakeCase {
-            goal: goal_id(&v),
-            extended_lambda: s(&v, "variant") == "ExtendedLambda",
-            clauses: items(&v, "clauses")
-                .iter()
-                .filter_map(|c| c.as_str().map(str::to_owned))
-                .collect(),
-        },
-        "SolveAll" => Response::SolveAll(
-            items(&v, "solutions")
-                .iter()
-                .map(|sol| (goal_id(sol), s(sol, "expression").to_owned()))
-                .collect(),
-        ),
-        "JumpToError" => Response::JumpToError {
-            file: PathBuf::from(s(&v, "filepath")),
-            position: v.get("position").and_then(Json::as_u64).unwrap_or(1) as usize,
-        },
-        "DoneAborting" => Response::DoneAborting,
-        "DoneExiting" => Response::DoneExiting,
-        _ => Response::Other(line.to_owned()),
-    }
-}
-
-// ----- the texts of the information window ----------------------------------------------------
-
-const RULE: usize = 60;
-
-/// `———— name ————…` across the window, as the information window separates sections.
-fn rule(name: &str) -> String {
-    let head = format!("———— {name} ");
-    let n = RULE.saturating_sub(head.chars().count());
-    format!("{head}{}", "—".repeat(n))
-}
-
-/// Where a range of Agda's starts, as `file:line.col-col`.
-fn place(range: &Json) -> String {
-    let Some(first) = range.as_array().and_then(|r| r.first()) else {
-        return String::new();
-    };
-    let start = first.get("start").unwrap_or(&Json::Null);
-    let end = first.get("end").unwrap_or(&Json::Null);
-    let n = |v: &Json, k: &str| v.get(k).and_then(Json::as_u64).unwrap_or(0);
-    let file = s(first, "source");
-    let file = if file.is_empty() {
-        String::new()
-    } else {
-        format!("{file}:")
-    };
-    if n(start, "line") == n(end, "line") {
-        format!(
-            "{file}{}.{}-{}",
-            n(start, "line"),
-            n(start, "col"),
-            n(end, "col")
-        )
-    } else {
-        format!(
-            "{file}{}.{}-{}.{}",
-            n(start, "line"),
-            n(start, "col"),
-            n(end, "line"),
-            n(end, "col")
-        )
-    }
-}
-
-/// The name of a goal or meta in an output form: `?3` for an interaction point, `_10` for a
-/// meta, or the text of whatever else names it.
-fn meta_name(obj: &Json) -> String {
-    match obj {
-        Json::Number(n) => format!("?{n}"),
-        Json::String(s) => s.clone(),
-        Json::Object(_) => match obj.get("id").and_then(Json::as_u64) {
-            Some(id) => format!("?{id}"),
-            None => s(obj, "name").to_owned(),
-        },
-        Json::Array(items) => items.iter().map(meta_name).collect::<Vec<_>>().join(", "),
-        _ => String::new(),
-    }
-}
-
-/// One output form (a goal or a constraint) as a line.
-fn output_form(form: &Json) -> String {
-    let name = form.get("constraintObj").map(meta_name).unwrap_or_default();
-    let ty = s(form, "type");
-    match s(form, "kind") {
-        "OfType" => format!("{name} : {ty}"),
-        "JustType" => format!("Type {name}"),
-        "JustSort" => format!("Sort {name}"),
-        "Assign" => format!("{name} := {}", s(form, "value")),
-        "TypedAssign" => format!("{name} := {} :? {ty}", s(form, "value")),
-        "CmpInType" => format!(
-            "{} {} {} : {ty}",
-            s(form, "constraintObj1"),
-            s(form, "comparison"),
-            s(form, "constraintObj2")
-        ),
-        "CmpTypes" | "CmpLevels" | "CmpTeles" | "CmpSorts" | "CmpElim" => format!(
-            "{} {} {}",
-            form.get("constraintObjs")
-                .and_then(|o| o.get(0))
-                .map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_owned))
-                .unwrap_or_default(),
-            s(form, "comparison"),
-            form.get("constraintObjs")
-                .and_then(|o| o.get(1))
-                .map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_owned))
-                .unwrap_or_default(),
-        ),
-        _ if !ty.is_empty() => format!("{name} : {ty}"),
-        kind => format!("{name} {kind}"),
-    }
-}
-
-fn messages(list: &[Json]) -> Vec<String> {
-    list.iter()
-        .map(|m| match m {
-            Json::String(s) => s.clone(),
-            m => s(m, "message").to_owned(),
-        })
-        .collect()
-}
-
-/// A context entry as a line: `x : A`, marked when it is not in scope.
-fn entry(e: &Json) -> String {
-    let name = s(e, "reifiedName");
-    let name = if name.is_empty() {
-        s(e, "originalName")
-    } else {
-        name
-    };
-    let scope = if e.get("inScope").and_then(Json::as_bool) == Some(false) {
-        "  (not in scope)"
-    } else {
-        ""
-    };
-    format!("{name} : {}{scope}", s(e, "binding"))
-}
-
-fn names(list: &[Json]) -> String {
-    list.iter()
-        .map(|n| match n {
-            Json::String(s) => s.clone(),
-            n => n.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// The title and text of a `DisplayInfo`.
-pub(crate) fn display_info(info: &Json) -> (String, String) {
-    let text = |k: &str| s(info, k).to_owned();
-    match s(info, "kind") {
-        "AllGoalsWarnings" => {
-            let mut sections: Vec<String> = Vec::new();
-            let mut what: Vec<&str> = Vec::new();
-            let visible: Vec<String> = items(info, "visibleGoals")
-                .iter()
-                .map(output_form)
-                .collect();
-            let invisible: Vec<String> = items(info, "invisibleGoals")
-                .iter()
-                .map(|g| {
-                    let at = g
-                        .get("constraintObj")
-                        .and_then(|o| o.get("range"))
-                        .map(place)
-                        .unwrap_or_default();
-                    if at.is_empty() {
-                        output_form(g)
-                    } else {
-                        format!("{}  [ at {at} ]", output_form(g))
-                    }
-                })
-                .collect();
-            if !visible.is_empty() || !invisible.is_empty() {
-                what.push("Goals");
-                let mut goals = visible;
-                goals.extend(invisible);
-                sections.push(goals.join("\n"));
-            }
-            let errors = messages(items(info, "errors"));
-            if !errors.is_empty() {
-                what.push("Errors");
-                let name = if errors.len() == 1 { "Error" } else { "Errors" };
-                sections.push(format!("{}\n{}", rule(name), errors.join("\n\n")));
-            }
-            let warnings = messages(items(info, "warnings"));
-            if !warnings.is_empty() {
-                what.push("Warnings");
-                let name = if warnings.len() == 1 {
-                    "Warning"
-                } else {
-                    "Warnings"
-                };
-                sections.push(format!("{}\n{}", rule(name), warnings.join("\n\n")));
-            }
-            let title = if what.is_empty() {
-                "*All Done*".to_owned()
-            } else {
-                format!("*All {}*", what.join(", "))
+        "agda2-make-case-action" | "agda2-make-case-action-extendlam" => {
+            let [clauses] = args(items, 1, 1)?[..] else {
+                return None;
             };
-            (title, sections.join("\n"))
-        }
-        "Error" => {
-            let error = info.get("error").unwrap_or(&Json::Null);
-            let mut out = s(error, "message").to_owned();
-            let warnings = messages(items(info, "warnings"));
-            if !warnings.is_empty() {
-                out.push_str(&format!(
-                    "\n{}\n{}",
-                    rule("Warnings"),
-                    warnings.join("\n\n")
-                ));
-            }
-            ("*Error*".to_owned(), out)
-        }
-        "GoalSpecific" => {
-            let goal = info.get("goalInfo").unwrap_or(&Json::Null);
-            let g = |k: &str| s(goal, k).to_owned();
-            match s(goal, "kind") {
-                "GoalType" => {
-                    let mut out = format!("Goal: {}", g("type"));
-                    let aux = goal.get("typeAux").unwrap_or(&Json::Null);
-                    match s(aux, "kind") {
-                        "GoalAndHave" => out.push_str(&format!("\nHave: {}", s(aux, "expr"))),
-                        "GoalAndElaboration" => {
-                            out.push_str(&format!("\nElaborates to: {}", s(aux, "term")));
-                        }
-                        _ => {}
-                    }
-                    let boundary = names(items(goal, "boundary"));
-                    if !boundary.is_empty() {
-                        out.push_str(&format!("\n{}\n{boundary}", rule("Boundary")));
-                    }
-                    out.push('\n');
-                    out.push_str(&rule("Context"));
-                    // Innermost first, as the information window lists them.
-                    for e in items(goal, "entries").iter().rev() {
-                        out.push('\n');
-                        out.push_str(&entry(e));
-                    }
-                    let forms: Vec<String> =
-                        items(goal, "outputForms").iter().map(output_form).collect();
-                    if !forms.is_empty() {
-                        out.push_str(&format!("\n{}\n{}", rule("Constraints"), forms.join("\n")));
-                    }
-                    ("*Goal type etc.*".to_owned(), out)
-                }
-                "CurrentGoal" => ("*Current Goal*".to_owned(), g("type")),
-                "InferredType" => ("*Inferred Type*".to_owned(), g("expr")),
-                "NormalForm" => ("*Normal Form*".to_owned(), g("expr")),
-                "HelperFunction" => ("*Helper function*".to_owned(), g("signature")),
-                other => (format!("*{other}*"), goal.to_string()),
+            Response::MakeCase {
+                extended_lambda: head.ends_with("extendlam"),
+                clauses: list(clauses)?.iter().map(string).collect::<Option<_>>()?,
             }
         }
-        "Context" => (
-            "*Context*".to_owned(),
-            items(info, "context")
-                .iter()
-                .map(entry)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        "InferredType" => ("*Inferred Type*".to_owned(), text("expr")),
-        "NormalForm" => ("*Normal Form*".to_owned(), text("expr")),
-        "Constraints" => (
-            "*Constraints*".to_owned(),
-            items(info, "constraints")
-                .iter()
-                .map(output_form)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        "IntroNotFound" => (
-            "*Intro*".to_owned(),
-            "No introduction forms found.".to_owned(),
-        ),
-        "IntroConstructorUnknown" => (
-            "*Intro*".to_owned(),
-            format!(
-                "Don't know which constructor to introduce of {}",
-                items(info, "constructors")
-                    .iter()
-                    .filter_map(Json::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" or ")
-            ),
-        ),
-        "Auto" => ("*Auto*".to_owned(), text("info")),
-        "ModuleContents" => {
-            let mut out = String::from("Modules");
-            for name in items(info, "names") {
-                out.push_str(&format!("\n  {}", name.as_str().unwrap_or("")));
+        "agda2-solveAll-action" => {
+            let [solutions] = args(items, 1, 1)?[..] else {
+                return None;
+            };
+            let solutions = list(solutions)?;
+            if solutions.len() % 2 != 0 {
+                return None;
             }
-            out.push_str("\nNames");
-            for c in items(info, "contents") {
-                out.push_str(&format!("\n  {} : {}", s(c, "name"), s(c, "term")));
-            }
-            ("*Module contents*".to_owned(), out)
+            Response::SolveAll(
+                solutions
+                    .chunks(2)
+                    .map(|pair| Some((goal(&pair[0])?, string(&pair[1])?)))
+                    .collect::<Option<_>>()?,
+            )
         }
-        "SearchAbout" => {
-            let mut out = format!("Definitions about {}", text("search"));
-            for c in items(info, "results") {
-                out.push_str(&format!("\n  {} : {}", s(c, "name"), s(c, "term")));
+        "agda2-solve-action" => {
+            let [id, text] = args(items, 2, 2)?[..] else {
+                return None;
+            };
+            Response::Solve {
+                goal: goal(id)?,
+                text: string(text)?,
             }
-            ("*Search About*".to_owned(), out)
         }
-        "WhyInScope" => ("*Scope Info*".to_owned(), text("message")),
-        "Version" => (
-            "*Agda Version*".to_owned(),
-            format!("Agda version {}", text("version")),
-        ),
-        "Time" => ("*Time*".to_owned(), text("time")),
-        "CompilationOk" => (
-            "*Compilation result*".to_owned(),
-            "The module was successfully compiled.".to_owned(),
-        ),
-        other => (format!("*{other}*"), info.to_string()),
+        "agda2-maybe-goto" | "agda2-goto" => {
+            let [place] = args(items, 1, 1)?[..] else {
+                return None;
+            };
+            let Sexp::List(file, Some(position)) = place else {
+                return None;
+            };
+            let [Sexp::Str(file)] = file.as_slice() else {
+                return None;
+            };
+            Response::Goto {
+                file: PathBuf::from(file),
+                position: natural(position)?,
+            }
+        }
+        "agda2-abort-done" => {
+            args(items, 0, 0)?;
+            Response::AbortDone
+        }
+        "agda2-exit-done" => {
+            args(items, 0, 0)?;
+            Response::ExitDone
+        }
+        _ => return None,
+    })
+}
+
+/// Read one line Agda printed: one list, its whole line, as agda2-mode's output filter reads
+/// it; a `((last . N) . FORM)` gives its priority.
+pub(crate) fn parse(line: &str) -> Reply {
+    let other = || Reply::now(Response::Other(line.to_owned()));
+    let Ok(mut forms) = read_all(line) else {
+        return other();
+    };
+    if forms.len() != 1 {
+        return other();
     }
+    let Sexp::List(mut items, None) = flatten(forms.remove(0)) else {
+        return other();
+    };
+    let mut last = None;
+    if let Some(Sexp::List(tag, Some(priority))) = items.first() {
+        if let ([Sexp::Sym(name)], Sexp::Int(n)) = (tag.as_slice(), priority.as_ref()) {
+            if name == "last" {
+                last = Some(*n);
+                items.remove(0);
+            }
+        }
+    }
+    let Some((Sexp::Sym(head), rest)) = items.split_first() else {
+        return other();
+    };
+    match response(head, rest) {
+        Some(response) => Reply { last, response },
+        None => other(),
+    }
+}
+
+/// The highlighting of a file Agda wrote (`(REMOVE ANNOTATION...)`).
+pub(crate) fn parse_highlighting(text: &str) -> Option<Response> {
+    let forms = read_all(text).ok()?;
+    let [form] = forms.as_slice() else {
+        return None;
+    };
+    let items = list(form)?;
+    let (remove, items) = items.split_first()?;
+    Some(Response::Highlight {
+        remove: !nil(remove),
+        items: annotations(items)?,
+    })
+}
+
+/// Why a highlighting file Agda named is not read: it is not a file Agda wrote for the
+/// front end in its temporary directory `tmp` (spec R65).
+pub(crate) fn highlighting_file_refused(
+    files: &edom_api::fs::FileAccess,
+    tmp: &Path,
+    path: &Path,
+) -> Option<String> {
+    let path = edom_api::fs::normalize(path);
+    let in_tmp = path.parent() == Some(edom_api::fs::normalize(tmp).as_path());
+    let named = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("agda2-"));
+    if !path.is_absolute() || !in_tmp || !named {
+        return Some(format!(
+            "{} is not a file of Agda's in {}",
+            path.display(),
+            tmp.display()
+        ));
+    }
+    match files.link_metadata(&path) {
+        Ok(m) if m.kind == edom_api::fs::FileKind::File => None,
+        Ok(_) => Some(format!("{} is not a regular file", path.display())),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// Take in the highlighting file `path` Agda named, as agda2-mode's
+/// `agda2-highlight-load-and-delete-action` does: read it and delete it. Only a regular file
+/// directly in `tmp`, Agda's temporary directory, whose name starts `agda2-` (Agda's
+/// `agda2-mode…`, ragda's `agda2-highlighting-…`), is read or deleted; anything else is
+/// left alone (spec R65). `None` when it is refused or cannot be read.
+pub(crate) fn take_highlighting_file(
+    files: &edom_api::fs::FileAccess,
+    tmp: &Path,
+    path: &Path,
+) -> Option<Response> {
+    if highlighting_file_refused(files, tmp, path).is_some() {
+        return None;
+    }
+    let path = edom_api::fs::normalize(path);
+    let read = files.read_no_follow(&path, MAX_LINE as u64);
+    let _ = files.remove_file(&path);
+    parse_highlighting(&String::from_utf8_lossy(&read.ok()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // spec: packages/agda#R6
+    // spec: packages/agda#R6, packages/agda#R51
     #[test]
     fn strings_are_quoted_as_agda2_mode_quotes_them() {
         assert_eq!(quote("a\"b\\c\nd"), r#""a\"b\\c\nd""#);
         assert_eq!(quote("x → ℕ"), r#""x \x2192\& \x2115\&""#);
+        assert_eq!(quote("a\rb\tc\u{7}"), r#""a\rb\tc\7\&""#);
     }
 
     // spec: packages/agda#R6
@@ -657,7 +657,11 @@ mod tests {
         );
         assert_eq!(
             iotcm("/t/A.agda", true, "Cmd_load \"/t/A.agda\" []"),
-            "IOTCM \"/t/A.agda\" NonInteractive Direct (Cmd_load \"/t/A.agda\" [])\n"
+            "IOTCM \"/t/A.agda\" NonInteractive Indirect (Cmd_load \"/t/A.agda\" [])\n"
+        );
+        assert_eq!(
+            iotcm("/t/A.agda", false, "Cmd_show_version"),
+            "IOTCM \"/t/A.agda\" None Indirect (Cmd_show_version)\n"
         );
     }
 
@@ -665,14 +669,14 @@ mod tests {
     #[test]
     fn prompts_and_lines_are_split_wherever_the_output_is_cut() {
         let mut lines = Lines::default();
-        assert_eq!(lines.push("JSO"), vec![]);
+        assert_eq!(lines.push("Agd"), vec![]);
         assert_eq!(
-            lines.push("N> {\"a\":1}\n{\"b\""),
-            vec![Line::Prompt, Line::Json("{\"a\":1}".to_owned())]
+            lines.push("a2> (a 1)\n(b"),
+            vec![Line::Prompt, Line::Text("(a 1)".to_owned())]
         );
         assert_eq!(
-            lines.push(":2}\nJSON> "),
-            vec![Line::Json("{\"b\":2}".to_owned()), Line::Prompt]
+            lines.push(" 2)\nAgda2> "),
+            vec![Line::Text("(b 2)".to_owned()), Line::Prompt]
         );
         assert_eq!(lines.push(""), vec![]);
     }
@@ -681,102 +685,261 @@ mod tests {
     #[test]
     fn a_line_over_the_limit_is_dropped_up_to_its_break() {
         let mut lines = Lines::with_limit(8);
-        assert_eq!(lines.push("JSON> 0123"), vec![Line::Prompt]);
+        assert_eq!(lines.push("Agda2> 0123"), vec![Line::Prompt]);
         // Past the limit with no break: dropped now, and what follows up to the break.
         assert_eq!(lines.push("456789"), vec![Line::TooLong]);
         assert_eq!(lines.push("still the same line"), vec![]);
         assert_eq!(
-            lines.push(" end\n{\"a\":1}\nJSON> "),
-            vec![Line::Json("{\"a\":1}".to_owned()), Line::Prompt]
+            lines.push(" end\n(a 1)\nAgda2> "),
+            vec![Line::Text("(a 1)".to_owned()), Line::Prompt]
         );
         // A long line that comes whole, break and all, is dropped too.
         assert_eq!(
-            lines.push("0123456789abc\n{}\n"),
-            vec![Line::TooLong, Line::Json("{}".to_owned())]
+            lines.push("0123456789abc\n(b)\n"),
+            vec![Line::TooLong, Line::Text("(b)".to_owned())]
         );
         assert_eq!(Lines::default().limit, MAX_LINE);
         assert_eq!(MAX_LINE, 256 * 1024 * 1024);
     }
 
+    fn now(response: Response) -> Reply {
+        Reply::now(response)
+    }
+
     // spec: packages/agda#R8, packages/agda#R41
     #[test]
-    fn replies_are_parsed() {
-        let hl = r#"{"direct":true,"info":{"payload":[{"atoms":["function","operator"],"definitionSite":{"filepath":"/t/A.agda","position":66},"note":"","range":[66,69],"tokenBased":"NotOnlyTokenBased"}],"remove":false},"kind":"HighlightingInfo"}"#;
+    fn responses_are_read_as_data() {
         assert_eq!(
-            parse(hl),
-            Response::Highlighting {
-                items: vec![Highlight {
-                    start: 65,
-                    end: 68,
-                    atoms: vec!["function".into(), "operator".into()],
-                    site: Some((PathBuf::from("/t/A.agda"), 66)),
-                }]
+            parse(r#"(agda2-status-action "Checked,ShowImplicit")"#),
+            now(Response::Status(vec![
+                "Checked".into(),
+                "ShowImplicit".into()
+            ]))
+        );
+        assert_eq!(
+            parse(r#"(agda2-status-action "")"#),
+            now(Response::Status(vec![]))
+        );
+        // Agda's string escapes: a line break, a quote and a backslash; the rest as it is.
+        assert_eq!(
+            parse(r#"(agda2-info-action "*Error*" "a\n\"b\" \\ →	x" nil)"#),
+            now(Response::Info {
+                title: "*Error*".into(),
+                text: "a\n\"b\" \\ →\tx".into(),
+                append: false,
+                annotations: vec![],
+                copy: false,
+            })
+        );
+        let info = r#"(agda2-info-action "*All Goals*" "?0 : ℕ" nil '(0 1 (symbol) t) '(5 6 (function) nil nil ("/t/A.agda" . 25)) '(7 9 (url "https://x/y") t))"#;
+        let Reply {
+            last: None,
+            response: Response::Info { annotations, .. },
+        } = parse(info)
+        else {
+            panic!("{:?}", parse(info));
+        };
+        assert_eq!(
+            annotations,
+            [
+                Annotation {
+                    start: 0,
+                    end: 1,
+                    aspects: vec!["symbol".into()],
+                    url: None,
+                    token_based: true,
+                    note: None,
+                    site: None,
+                },
+                Annotation {
+                    start: 5,
+                    end: 6,
+                    aspects: vec!["function".into()],
+                    url: None,
+                    token_based: false,
+                    note: None,
+                    site: Some((PathBuf::from("/t/A.agda"), 25)),
+                },
+                Annotation {
+                    start: 7,
+                    end: 9,
+                    aspects: vec![],
+                    url: Some("https://x/y".into()),
+                    token_based: true,
+                    note: None,
+                    site: None,
+                },
+            ]
+        );
+        assert_eq!(
+            parse(r#"(agda2-info-action "*Type-checking*" "Checking A." t)"#).response,
+            Response::Info {
+                title: "*Type-checking*".into(),
+                text: "Checking A.".into(),
+                append: true,
+                annotations: vec![],
+                copy: false,
             }
         );
-        let give = r#"{"giveResult":{"str":"suc ?"},"interactionPoint":{"id":2,"range":[]},"kind":"GiveAction"}"#;
+        // Mimer's answer has no third argument.
+        assert!(matches!(
+            parse(r#"((last . 1) . (agda2-info-action "*Mimer*" "No solution found"))"#),
+            Reply {
+                last: Some(1),
+                response: Response::Info { append: false, .. }
+            }
+        ));
+        assert!(matches!(
+            parse(r#"(agda2-info-action-and-copy "*Helper function*" "aux : ℕ\n" nil)"#).response,
+            Response::Info { copy: true, .. }
+        ));
         assert_eq!(
-            parse(give),
+            parse(r#"((last . 1) . (agda2-goals-action '(0 1 3)))"#),
+            Reply {
+                last: Some(1),
+                response: Response::Goals(vec![0, 1, 3])
+            }
+        );
+        assert_eq!(
+            parse("((last . 1) . (agda2-goals-action '()))").response,
+            Response::Goals(vec![])
+        );
+        assert_eq!(
+            parse(r#"(agda2-give-action 3 "suc ?")"#).response,
             Response::Give {
-                goal: 2,
+                goal: 3,
                 given: Given::Text("suc ?".into())
             }
         );
-        let keep = r#"{"giveResult":{"paren":false},"interactionPoint":{"id":1,"range":[]},"kind":"GiveAction"}"#;
         assert_eq!(
-            parse(keep),
+            parse("(agda2-give-action 0 'paren)").response,
             Response::Give {
-                goal: 1,
-                given: Given::Keep(false)
+                goal: 0,
+                given: Given::Paren
             }
         );
-        let case = r#"{"clauses":["zero + n = ?","suc m + n = ?"],"interactionPoint":{"id":0,"range":[]},"kind":"MakeCase","variant":"Function"}"#;
         assert_eq!(
-            parse(case),
-            Response::MakeCase {
-                goal: 0,
-                extended_lambda: false,
-                clauses: vec!["zero + n = ?".into(), "suc m + n = ?".into()]
+            parse("(agda2-give-action 2 'no-paren)").response,
+            Response::Give {
+                goal: 2,
+                given: Given::NoParen
             }
         );
         assert_eq!(
             parse(
-                r#"{"interactionPoints":[{"id":0,"range":[]},{"id":3,"range":[]}],"kind":"InteractionPoints"}"#
+                r#"((last . 2) . (agda2-make-case-action-extendlam '("zero → ?" "(suc x) → ?")))"#
             ),
-            Response::InteractionPoints(vec![0, 3])
+            Reply {
+                last: Some(2),
+                response: Response::MakeCase {
+                    extended_lambda: true,
+                    clauses: vec!["zero → ?".into(), "(suc x) → ?".into()]
+                }
+            }
         );
-        assert!(matches!(parse("not json"), Response::Other(_)));
+        assert_eq!(
+            parse(r#"((last . 2) . (agda2-solveAll-action '(0 "zero" 3 "suc n")))"#).response,
+            Response::SolveAll(vec![(0, "zero".into()), (3, "suc n".into())])
+        );
+        assert_eq!(
+            parse(r#"((last . 3) . (agda2-maybe-goto '("/t/A.agda" . 86)))"#),
+            Reply {
+                last: Some(3),
+                response: Response::Goto {
+                    file: PathBuf::from("/t/A.agda"),
+                    position: 86
+                }
+            }
+        );
+        assert_eq!(
+            parse(r#"(agda2-highlight-load-and-delete-action "/tmp/agda2-mode1-0")"#).response,
+            Response::HighlightFile(PathBuf::from("/tmp/agda2-mode1-0"))
+        );
+        assert_eq!(
+            parse(r#"(agda2-highlight-add-annotations 'nil '(167 168 (bound) nil nil ("/t/A.agda" . 155)))"#)
+                .response,
+            Response::Highlight {
+                remove: false,
+                items: vec![Annotation {
+                    start: 167,
+                    end: 168,
+                    aspects: vec!["bound".into()],
+                    url: None,
+                    token_based: false,
+                    note: None,
+                    site: Some((PathBuf::from("/t/A.agda"), 155)),
+                }]
+            }
+        );
+        assert_eq!(
+            parse("(agda2-highlight-clear)").response,
+            Response::ClearHighlighting { token_based: false }
+        );
+        assert_eq!(parse("(agda2-abort-done)").response, Response::AbortDone);
+        // Not one form, not a list, a function agda2-mode does not know, arguments of the
+        // wrong types: ignored, and never evaluated.
+        for line in [
+            "not lisp (",
+            "(a) (b)",
+            "hello",
+            "(shell-command \"rm -rf /\")",
+            "(agda2-give-action \"x\" 'paren)",
+            "(agda2-goals-action '(0 \"1\"))",
+            "(agda2-status-action)",
+            "(agda2-abort-done 1)",
+        ] {
+            assert!(
+                matches!(parse(line).response, Response::Other(_)),
+                "{line}: {:?}",
+                parse(line)
+            );
+        }
     }
 
-    // spec: packages/agda#R18
+    // spec: packages/agda#R65
     #[test]
-    fn the_information_texts_follow_the_emacs_mode() {
-        let goals: Json = serde_json::from_str(r#"{"errors":[],"invisibleGoals":[{"constraintObj":{"name":"_10","range":[{"end":{"col":8,"line":14,"pos":139},"start":{"col":7,"line":14,"pos":138}}]},"kind":"OfType","type":"ℕ"}],"kind":"AllGoalsWarnings","visibleGoals":[{"constraintObj":{"id":0,"range":[]},"kind":"OfType","type":"ℕ"},{"constraintObj":{"id":1,"range":[]},"kind":"OfType","type":"A"}],"warnings":[]}"#).unwrap();
-        let (title, text) = display_info(&goals);
-        assert_eq!(title, "*All Goals*");
-        assert_eq!(text, "?0 : ℕ\n?1 : A\n_10 : ℕ  [ at 14.7-8 ]");
-
-        let context: Json = serde_json::from_str(r#"{"goalInfo":{"boundary":[],"entries":[{"binding":"ℕ","inScope":true,"originalName":"m","reifiedName":"m"},{"binding":"ℕ","inScope":true,"originalName":"n","reifiedName":"n"}],"kind":"GoalType","outputForms":[],"rewrite":"Simplified","type":"ℕ","typeAux":{"expr":"ℕ","kind":"GoalAndHave"}},"interactionPoint":{"id":0,"range":[]},"kind":"GoalSpecific"}"#).unwrap();
-        let (title, text) = display_info(&context);
-        assert_eq!(title, "*Goal type etc.*");
+    fn a_highlighting_file_is_read() {
         assert_eq!(
-            text,
-            format!("Goal: ℕ\nHave: ℕ\n{}\nn : ℕ\nm : ℕ", rule("Context"))
+            parse_highlighting(
+                r#"(nil (1 7 (keyword) t) (13 18 (keyword) t) (46 47 (function) nil nil ("/t/A.agda" . 25)))"#
+            ),
+            Some(Response::Highlight {
+                remove: false,
+                items: vec![
+                    Annotation {
+                        start: 1,
+                        end: 7,
+                        aspects: vec!["keyword".into()],
+                        url: None,
+                        token_based: true,
+                        note: None,
+                        site: None,
+                    },
+                    Annotation {
+                        start: 13,
+                        end: 18,
+                        aspects: vec!["keyword".into()],
+                        url: None,
+                        token_based: true,
+                        note: None,
+                        site: None,
+                    },
+                    Annotation {
+                        start: 46,
+                        end: 47,
+                        aspects: vec!["function".into()],
+                        url: None,
+                        token_based: false,
+                        note: None,
+                        site: Some((PathBuf::from("/t/A.agda"), 25)),
+                    },
+                ]
+            })
         );
-
-        let done: Json =
-            serde_json::from_str(r#"{"errors":[],"invisibleGoals":[],"kind":"AllGoalsWarnings","visibleGoals":[],"warnings":[]}"#)
-                .unwrap();
-        assert_eq!(display_info(&done).0, "*All Done*");
-        let error: Json = serde_json::from_str(
-            r#"{"error":{"message":"A.agda:1.1-5: error: [NotInScope]"},"kind":"Error","warnings":[]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            display_info(&error),
-            (
-                "*Error*".to_owned(),
-                "A.agda:1.1-5: error: [NotInScope]".to_owned()
-            )
-        );
+        assert!(matches!(
+            parse_highlighting("(remove)"),
+            Some(Response::Highlight { remove: true, .. })
+        ));
+        assert_eq!(parse_highlighting("(nil (1 2"), None);
     }
 }

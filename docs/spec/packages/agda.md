@@ -1,9 +1,12 @@
 # The agda package
 
 The package `agda` (`packages/agda`) is Agda's front end: what agda2-mode does, over one
-`agda --interaction-json` process: loading, goals, give/refine/case split, type and context
-queries, highlighting, go to definition, the information window, and the Agda input method
-(`docs/design/decisions/agda.md`, AGDA-0001 to AGDA-0024; decisions 0128, 0152).
+`agda --interaction` process, speaking Agda's Emacs protocol as agda2-mode does: loading,
+goals, give/refine/case split, type and context queries, highlighting, go to definition,
+the information window, and the Agda input method (edom's
+`docs/design/decisions/agda.md`, AGDA-0001 to AGDA-0024; this repository's
+`docs/decisions/agda.md`, AGDA-0025, and the editing side (indentation, comments, the
+owner's translations and arguments), AGDA-0026 to AGDA-0033; decisions 0128, 0152).
 
 ## 1. Scope
 
@@ -40,11 +43,28 @@ program Agda is run with, as agda2-mode's `agda2-program-name` (AGDA-0020); and
 `agda-information-window-fit` (kind `Bool`, default `t`, set as
 `spec/packages/api.md#R44` says): whether the information window is fitted to what it shows (R59, AGDA-0024), as
 agda2-mode fits it with `fit-window-to-buffer`; `(setopt agda-information-window-fit nil)`
-leaves it the size it was made, or the owner's.
+leaves it the size it was made, or the owner's. And two of the editing side:
+`agda-program-args` (kind list of strings, default nil, owner only): arguments given to
+Agda after its own and with each load (R75), agda2-mode's `agda2-program-args`; and
+`agda-input-user-translations` (kind list of `(KEY . (TRANSLATION ...))`, default nil):
+the owner's translations for the input method (R74), agda-input.el's option of that name.
+And three beyond the session (AGDA-0042, AGDA-0045): `agda-highlight-level` (kind choice
+of `none`, `non-interactive`, `interactive`, default `non-interactive`, alias
+`agda2-highlight-level`, feature `agda2-highlight`): the level of the commands that
+highlight (R84); `agda-backend` (kind string, default nil, alias `agda2-backend`) and
+`agda-backend-default-payload` (kind string, default nil, alias
+`agda2-backend-default-payload`): the backend and payload of `agda2-compile` and
+`agda2-backend-cmd`, asked for when nil (R82).
+And one for ragda (AGDA-0047): `agda-rich-messages` (kind `t`, nil or `auto`, default
+`auto`, no agda2-mode alias): whether Agda is started with ragda's `--rich-messages`
+(R90).
 
 Layers: `agda` (precedence 150: above `global` and per-buffer layers, below evil's states,
 so its keys work in every state; alias `agda2-mode-map`) and `agda/normal` (evil's normal
-state + 10, for `g d`), each on only in Agda buffers.
+state + 10, for `g d`), and `agda/insert` and `agda/emacs` (precedence 150, insert state and
+evil off, for `TAB`, R70), each on only in Agda buffers. `agda2-info-mode-map` (the layer of
+`agda2-info-mode`, with `agda2-info-mode-map/normal`) and `agda-goals-mode-map` (of
+`agda-goals-mode`, with `agda-goals-mode-map/normal`), R81 and R88.
 
 | Command | Effect | Keys (`agda`) |
 |---|---|---|
@@ -78,9 +98,29 @@ state + 10, for `g d`), each on only in Agda buffers.
 | `agda2-remove-annotations` | `local` | `C-c C-x C-d` |
 | `agda2-goto-definition-keyboard` | `external` | `M-.` (`agda`); `g d` (`agda/normal`) |
 | `agda2-display-information-buffer` | `local` | none |
+| `eri-indent` | `reversible` | `TAB` (`agda/insert`, `agda/emacs`) |
+| `eri-indent-reverse` | `reversible` | `S-TAB` |
+| `agda2-comment-dwim-rest-of-buffer` | `reversible` | `C-c C-x M-;` |
+| `agda2-set-program-version` | `external` | `C-c C-x C-s` |
+| `agda2-compile` | `external` | `C-c C-x C-c` |
+| `agda2-backend-cmd` | `external` | `C-c C-i` |
+| `agda2-info-goto-definition-keyboard` | `local` | `RET`, `M-.` (`agda2-info-mode-map`); `RET`, `g d` (`/normal`) |
+| `agda2-popup-menu-3` | `local` | none (agda2-mode: `mouse-3` in a goal) |
+| `agda2-menu` | `local` | none (agda2-mode: the menu bar's Agda menu) |
+| `edom-agda-goals-panel` | `external` | none |
+| `edom-agda-goals-goto` | `local` | `RET` (`agda-goals-mode-map`, `/normal`) |
+| `edom-agda-section-toggle` | `local` | `TAB` (`agda2-info-mode-map`, `agda-goals-mode-map`, each with `/normal`) |
 
-Major mode `agda2-info-mode` (parent `special-mode`, name `AgdaInfo`) for
-`*Agda information*`.
+Major mode `agda2-info-mode` (parent `special-mode`, name `AgdaInfo`, layer
+`agda2-info-mode-map`) for `*Agda information*`; `agda-goals-mode` (parent `special-mode`,
+name `AgdaGoals`, layer `agda-goals-mode-map`) for the goals panel `agda-goals` (R88).
+
+Mode-line segments: `agda-info-title` (left, priority 100: Agda's title of what the
+information buffer shows, face `agda-info-title`, R80), `agda-status` (right, priority 40:
+Agda's status in an Agda buffer, R86), `agda-goals-file` (left, priority 100: the panel's
+file and Agda's title, R88). The `BufferJob` text says what Agda checks (R87).
+
+Transient menus: `agda2-goal-menu` and `agda2-menu` (R89).
 
 Faces: `agda-goal`; one `agda-ASPECT` per text aspect (`keyword`, `comment`, `markup`,
 `string`, `number`, `symbol`, `primitivetype`, `bound`, `generalizable`,
@@ -92,10 +132,17 @@ background aspect (`error`, `errorwarning`, `unsolvedmeta`, `unsolvedconstraint`
 `positivityproblem`, `incompletepattern`, `catchallclause`, `confluenceproblem`, ...), a
 background tint.
 
+`agda-info-title` (bold): the information buffer's title in its mode line.
+
+`agda-mismatch` (an underline and the background of `agda-error`, bold, no text colour)
+and `agda-section` (bold, inheriting `section-heading`): ragda's aspects `mismatch` and
+`section` in information buffers (R91, R92).
+
 Input method `Agda` (indicator `∏`), inheriting `TeX`.
 
 Events used: `AutoMode` (attach Agda buffers), `BackgroundPoll`, `KillBuffer`. Service
-provided: `BufferJob` (the checking progress).
+provided: `BufferJob` (the checking progress). A progress reporter `Agda: checking M` while a
+load checks modules (R87).
 
 Rust: trait `Agda` (`agda_running`, `agda_busy`, `agda_progress`,
 `agda_checked`, `agda_info_buffer`, `agda_goals`, `agda_goal_at`, `is_agda_buffer`,
@@ -116,19 +163,21 @@ nothing.
 | Option or hook | Status | What edom does, or why not |
 |---|---|---|
 | `agda2-program-name` | provided | `edom-agda-program-name` (R24), mapped in the manifest |
-| `agda2-program-args` | hard-coded | Agda is run with `--interaction-json` only; other arguments belong in a program `edom-agda-program-name` names (R61, R62) |
-| `agda2-backend` | out | there is no compile command (`agda2-compile`) |
+| `agda2-program-args` | provided | `edom-agda-program-args` (R75), mapped in the manifest; only the owner sets it |
+| `agda2-backend` | provided | `edom-agda-backend` (R82), mapped in the manifest |
+| `agda2-backend-default-payload` | provided | `edom-agda-backend-default-payload` (R82), mapped in the manifest |
 | `agda2-information-window-max-height` | hard-coded | at most 35% of the frame (R59); `edom-agda-information-window-fit` turns the fitting off, which agda2-mode has no option for |
 | `agda2-fontset-name` | out | fonts are the frame's; no fontset per mode |
-| `agda2-highlight-level` | hard-coded | `NonInteractive` for commands that highlight, else `None` (R6): highlighting comes when a command is done |
+| `agda2-highlight-level` | provided | `edom-agda-highlight-level` (R84), mapped in the manifest (feature `agda2-highlight`), default `non-interactive` as agda2-mode's |
 | `agda2-highlight-face-groups` | hard-coded | each aspect's face inherits one of edom's syntax faces (section 3), as the `default-faces` group would |
 | `agda2-highlight-*-face` | provided | faces, not options: `agda-ASPECT` (section 3), set as any face is; the upstream face names are not aliases |
 | `agda-input-tweak-all`, `agda-input-inherit`, `agda-input-translations` | hard-coded | read from the installed Agda's `agda-input.el` (R21), inheriting the TeX method |
-| `agda-input-user-translations` | out | no translations of the owner's own for the method yet |
-| `agda2-mode-abbrevs-use-defaults` | out | no abbreviations |
+| `agda-input-user-translations` | provided | `edom-agda-input-user-translations` (R74), mapped in the manifest (feature `agda-input`) |
+| `agda2-mode-abbrevs-use-defaults` | out | edom has no abbreviations (no abbrev table in the package API; elisp-lite lists `abbrev-mode` as unsupported), so neither agda2-abbrevs.el's table nor this switch (AGDA-0033) |
+| `agda2-repeatable-commands` | out | edom has no `repeat-mode` (no keymap a command makes transient for the next key in the package API), so `C-c C-f` then `C-f` does not repeat (AGDA-0033) |
 | `agda2-mode-hook` | out | there is no `agda2-mode` major mode: an Agda file keeps its own mode and gets the package's layers and input method by its name (R1, R2) |
 
-Totals: 2 provided, 5 hard-coded, 5 out (rows; the functions of R63 and R64 besides).
+Totals: 7 provided, 3 hard-coded, 4 out (rows; the functions of R63 and R64 besides).
 
 ## 4. Behaviour
 
@@ -143,60 +192,77 @@ Totals: 2 provided, 5 hard-coded, 5 out (rows; the functions of R63 and R64 besi
 ### The process
 
 - **R3.** The first command that needs Agda MUST start the program with
-  `--interaction-json` appended, in the file's directory, marked as running code from it,
-  through the choke point as principal `agda`, with a reader thread (`edom-agda`). Not
+  `--interaction` appended (Agda's Emacs protocol, as agda2-mode runs it; AGDA-0025), in
+  the file's directory, marked as running code from it, with `TMPDIR` set to the editor's
+  temporary directory (R65), through the choke point as principal `agda`, with a reader
+  thread (`edom-agda`). Not
   found: `agda-error` `Cannot run Agda: PROGRAM is not on PATH`; other failures:
   `Cannot run Agda: MESSAGE`; no thread: `Cannot start a thread to read Agda's replies`.
 - **R4.** Before sending, the file's directory MUST be trusted: if not, the owner is asked
   once (reason `Agda would check its files, which runs their macros`) and the command fails
   with the core's untrusted error for `Agda`.
 - **R5.** A command that saves (load, case split, ...) MUST save a modified buffer first.
-- **R6.** Each command MUST be one line `IOTCM "FILE" LEVEL Direct (COMMAND)\n`, FILE quoted
-  as agda2-mode quotes strings, LEVEL `NonInteractive` when highlighting is wanted, else
-  `None`.
+- **R6.** Each command MUST be one line `IOTCM "FILE" LEVEL Indirect (COMMAND)\n`, as
+  agda2-mode's `agda2-go` writes it, FILE quoted as agda2-mode quotes strings, LEVEL
+  the level of `agda-highlight-level` (R84) when highlighting is wanted, else `None`.
 - **R7.** One command MUST run at a time. While one runs, another MUST fail with
   `agda-error` `Agda has not finished the last command (agda2-abort stops it, agda2-restart starts Agda again)`;
   a command the package queues itself (the load after a case split) waits. Agda's prompt in
   its output ends the running command.
-- **R8.** Output MUST be split into prompts and JSON lines wherever it is cut; each line is a
-  reply. Replies handled: `HighlightingInfo`, `ClearHighlighting`, `Status` (checked or not),
-  `RunningInfo`, `ClearRunningInfo`, `DisplayInfo`, `InteractionPoints`, `GiveAction`,
-  `MakeCase`, `SolveAll`, `JumpToError`, `DoneAborting`, `DoneExiting`; others ignored.
+- **R8.** Output MUST be split into prompts (`Agda2> `) and lines wherever it is cut; each
+  line is one Lisp form, read as data with the core's reader and never evaluated, a reply.
+  A form `((last . N) . FORM)` MUST wait for the prompt and run then, after the replies
+  before it, the lowest N first and those of one N in the order they came (agda2-mode's
+  `agda2-run-last-commands`), before the command the prompt ends is done. Replies handled,
+  each as the agda2-mode function it names: `agda2-status-action` (kept: `Checked`,
+  `ShowImplicit`, ...), `agda2-info-action`, `agda2-info-action-and-copy` (R18, and its
+  text on the kill ring), `agda2-verbose` (R18), `agda2-highlight-add-annotations`,
+  `agda2-highlight-load-and-delete-action` (R65), `agda2-highlight-clear`,
+  `agda2-goals-action`, `agda2-give-action` (`'paren`, `'no-paren` or a string),
+  `agda2-make-case-action`, `agda2-make-case-action-extendlam`, `agda2-solveAll-action`,
+  `agda2-solve-action`, `agda2-goto`, `agda2-maybe-goto`, `agda2-abort-done`,
+  `agda2-exit-done`; others ignored.
 - **R9.** The prefix argument MUST choose the normalisation: none `Simplified`, `C-u`
   `Instantiated`, `C-u C-u` `Normalised`, more `HeadNormal`; for commands that default to
-  `AsIs`, none is `AsIs`. `compute` with `C-u` is `IgnoreAbstract`.
-- **R10.** `agda2-abort` MUST send `Cmd_abort`; `DoneAborting` clears the queue and says
-  `Aborted`. `agda2-quit` stops the process and removes the annotations; `agda2-restart`
+  `AsIs`, none is `AsIs`. `compute` with `C-u` is `IgnoreAbstract`. `agda2-give` with any
+  prefix argument gives `WithForce`, `agda2-refine` with any sends `Cmd_refine_or_intro
+  True` (a pattern-matching lambda); the commands that show arguments are R77.
+- **R10.** `agda2-abort` MUST send `Cmd_abort`; `agda2-abort-done` clears the queue, adds
+  `Aborted.` to the information buffer under `*Aborted*` (agda2-mode's
+  `agda2-abort-done`) and says `Aborted`. `agda2-quit` stops the process and removes the annotations; `agda2-restart`
   stops it and leaves the annotations, and the next command starts it again (R48). A
   process that exits ends the session.
 
 ### Goals
 
 - **R11.** After a load, the holes MUST be found in the text (R-terms), each `?` replaced by
-  `{!!}`, and each becomes a goal range numbered by `InteractionPoints`; ranges move with
+  `{!!}`, and each becomes a goal range numbered by `agda2-goals-action`; ranges move with
   edits. After a case split, the goals are numbered by the load that follows it.
 - **R12.** `agda2-next-goal` / `-previous-goal` MUST move to the next / previous goal's
   inside.
 - **R13.** A goal command (`agda2-give`, `-refine`, `-make-case`, the goal queries) MUST run on
   the goal at point, sending its number, its range (`Pn`) and its content; with an empty goal
   where an expression is wanted, the expression is read in the minibuffer (`Expression for
-  the goal`, `Variables to split on (empty: split the result)`, ...). `GiveAction` replaces
-  the goal with the given text (or keeps the braces' content); `MakeCase` replaces the
+  the goal`, `Variables to split on (empty: split the result)`, ...). `agda2-give-action` replaces
+  the goal with the given text, in parentheses for `'paren`, or keeps the braces' content
+  for `'no-paren`; a make-case action replaces the
   clause's lines (or the extended lambda's) with the new clauses and loads again;
-  `SolveAll` fills each solved goal.
+  a solve action fills each solved goal.
 - **R14.** A `...-maybe-toplevel` command outside a goal MUST read its input and run the
   top-level form of the command in the top-level module's scope.
 
 ### Highlighting
 
-- **R15.** A `HighlightingInfo` item's range `[from, to]` (1-based character offsets) MUST
+- **R15.** A highlighting annotation's range `(from to ...)` (1-based character offsets) MUST
   become the 0-based range `from-1 .. to-1`; empty items and items starting past the text are
   skipped. An item MUST get a range of owner `agda` with the face `agda-A` of the first text
   aspect A of the list order above that it has, and its definition site (file and position)
   as the range's value; and one range per background aspect it has. An item with neither a
-  face nor a site gets no text range.
+  face nor a site gets no text range. An item with no aspects removes highlighting (R85).
 - **R16.** Highlighting MUST be dropped when the buffer changed after the command was sent.
-  `ClearHighlighting` clears the owner's ranges.
+  `agda2-highlight-clear` clears the owner's ranges. Agda sends it only with no argument
+  (all highlighting) and the `remove` form of annotations only for `Cmd_tokenHighlighting`,
+  which the package does not send; both are read and not acted on.
 - **R17.** `agda2-goto-definition-keyboard` MUST jump to the definition site of the name at
   point (1-based position, made 0-based), remembering the jump for `M-,`. With a prefix
   argument it loads the file first when no site is known at point, and jumps when the load
@@ -218,10 +284,16 @@ Totals: 2 provided, 5 hard-coded, 5 out (rows; the functions of R63 and R64 besi
 
 ### The information buffer
 
-- **R18.** `DisplayInfo` and `RunningInfo` MUST write `*Agda information*` with a title
-  (`*All Goals*`, `*Error*`, `*Current Goal*`, `*Inferred Type*`, `*Normal Form*`,
-  `*Context*`, `*Constraints*`, `*Helper function*`, `*Type-checking*`, ...) and text as the
-  Emacs mode writes them.
+- **R18.** `agda2-info-action NAME TEXT APPEND ANNOTATIONS...` MUST write
+  `*Agda information*` as agda2-mode's `agda2-info-action` does, with Agda's NAME and TEXT
+  byte for byte: the buffer is emptied unless APPEND, then TEXT and a line break are added
+  when TEXT is not empty. NAME (agda2-mode's mode line: `*All Goals*`, `*Error*`,
+  `*Goal type etc.*`, `*Type-checking*`, ...) MUST be shown in the buffer's mode line
+  (R80), replaced by each reply; the buffer holds Agda's text only. The package MUST NOT
+  render or change Agda's text. ANNOTATIONS (0-based offsets into TEXT) MUST be kept with
+  the session at their places in the buffer (`agda_info_annotations`) and drawn (R80).
+  `agda2-verbose` TEXT MUST be added, with a line
+  break, to a buffer `*Agda debug*` of its own, not shown, keeping its last 10,000 lines.
 - **R19.** It MUST be shown in a window made 80 columns wide (at most half the window it
   splits) to the right of the file's window, reused while it shows, and then fitted (R59).
 - **R20.** It MUST belong to the workspace the command was run in: the current workspace
@@ -257,11 +329,11 @@ Totals: 2 provided, 5 hard-coded, 5 out (rows; the functions of R63 and R64 besi
 ### Settled cases
 
 - **R24.** Agda MUST be started as the setting `agda-program-name` (blank: `agda`), with
-  `--interaction-json` after it; the
+  `--interaction` and then the owner's arguments (R75) after it; the
   input method's table is read from the same program, or `agda` (R61). The package's principal MAY run what
   the owner names there (`spec/packages/api.md#R27`). A changed setting applies when Agda
   next starts (`agda2-restart`).
-- **R25.** A `ClearHighlighting` that comes after the buffer changed since its command was
+- **R25.** An `agda2-highlight-clear` that comes after the buffer changed since its command was
   sent MUST be dropped as highlighting is (R16): the ranges already there move with the
   edits, so they stay over the text they were for.
 - **R26.** The information buffer MUST follow AGDA-0017 (R20), not AGDA-0016, which it
@@ -301,9 +373,9 @@ Totals: 2 provided, 5 hard-coded, 5 out (rows; the functions of R63 and R64 besi
   `agda-function`, `agda-postulate`, `agda-primitive`, `agda-module`,
   `agda-generalizable`, `agda-macro`; `agda-goal` for holes); names bound in brackets, and a
   generalisable variable's name on a line with `=`, get none.
-- **R31.** The first `HighlightingInfo` with any text aspect MUST remove the `agda-syntax`
+- **R31.** The first highlighting with any text aspect MUST remove the `agda-syntax`
   ranges, and none MUST be added while Agda's highlighting is in the buffer (stale too).
-  Agda's highlighting cleared (an applied `ClearHighlighting`, `agda2-remove-annotations`,
+  Agda's highlighting cleared (an applied `agda2-highlight-clear`, `agda2-remove-annotations`,
   `agda2-quit`) MUST bring them back with the next scan. Scans go on for `g d`.
 - **R32.** The roots modules are looked for under MUST be, in order: the file's own root (the
   directory its module name says), the `include` directories of the nearest `.agda-lib`
@@ -349,34 +421,39 @@ Totals: 2 provided, 5 hard-coded, 5 out (rows; the functions of R63 and R64 besi
   last 16 KiB kept (cut at a character boundary). Goals and highlighting stay. A command
   that cannot be written to Agda drops the session and fails with the write's message. The
   next command starts a new process.
-- **R40.** `agda2-quit`, `agda2-restart`, `DoneAborting` and the process's end MUST drop a
+- **R40.** `agda2-quit`, `agda2-restart`, `agda2-abort-done` and the process's end MUST drop a
   pending `C-u g d` (R17), so no later load jumps for it.
 - **R41.** A line of Agda's output MUST be at most 256 MiB: past that, the line is dropped up
   to its next line break, it ends no command, and the message is `Agda printed a line over
-  256 MiB; it was dropped`. A line that is not JSON, or of an unknown `kind`, is ignored
-  (R8). A missing or mistyped field takes its default (0, empty, false); no reply stops the
-  reader.
-- **R42.** `HighlightingInfo`, `ClearHighlighting`, `InteractionPoints`, `GiveAction`,
-  `MakeCase` and `SolveAll` MUST apply only to the buffer of the command running, and MUST
-  be dropped when none runs or its buffer is gone; `InteractionPoints` while a case split's
-  command runs is dropped (R11). `JumpToError` MUST only move point (to position − 1, at
-  least 0) in a buffer already visiting the file it names; it opens nothing.
+  256 MiB; it was dropped`. A line that is not one Lisp form, a form that is not a list, a
+  function not of R8, or one with arguments of the wrong number or type, is ignored (R8);
+  no reply stops the reader.
+- **R42.** Highlighting, `agda2-highlight-clear`, `agda2-goals-action`,
+  `agda2-give-action`, the make-case actions and the solve actions MUST apply only to the
+  buffer of the command running (a reply tagged `last` runs before that command is done,
+  R8), and MUST be dropped when none runs or its buffer is gone; `agda2-goals-action`
+  while a case split's command runs is dropped (R11). A make-case action MUST replace the
+  clause of the goal the command was sent about (agda2-mode uses the line at point, which
+  is in that goal). `agda2-goto` and `agda2-maybe-goto` MUST only move point (to position
+  − 1, at least 0) in a buffer already visiting the file they name; they open nothing.
 - **R43.** Highlighting MUST also be dropped once the running command's own reply has
-  changed the text (a `GiveAction` or `MakeCase` applied). An item's range is clamped to the
+  changed the text (a give or make-case action applied). An item's range is clamped to the
   end of the text.
-- **R44.** A reply that edits a goal (`GiveAction`, `SolveAll`, `MakeCase`) MUST apply only
+- **R44.** A reply that edits a goal (give, solve or make-case action) MUST apply only
   while the goal's range still holds `{!` ... `!}` (at least 4 characters, starting `{!` and
-  ending `!}`); otherwise it is dropped. Each `GiveAction` and each `MakeCase` is one
-  transaction (source `native`); `MakeCase` keeps point, clamped to the new text; `SolveAll`
-  fills each solved goal in a transaction of its own and queues one `Cmd_give WithoutForce`
+  ending `!}`); otherwise it is dropped. Each give and each make-case action is one
+  transaction (source `native`); a make-case action keeps point, clamped to the new text; a
+  solve action fills each solved goal in a transaction of its own and queues one `Cmd_give WithoutForce`
   for it.
 - **R45.** The normalisation of R9 MUST be exactly: for commands not `AsIs` by default, no
   prefix `Simplified`, 4 `Instantiated`, 16 `Normalised`, any other `HeadNormal`; for those
   `AsIs` by default, none `AsIs`, 4 `Simplified`, 16 `Normalised`, any other `HeadNormal`;
   for `compute`, none `DefaultCompute`, 4 `IgnoreAbstract`, 16 `UseShowInstance`, any other
   `HeadCompute`.
-- **R46.** `RunningInfo` appended to `*Type-checking*` MUST keep at most its last 10,000
-  lines, dropping the oldest; `ClearRunningInfo` leaves only the title.
+- **R46.** Text appended under `*Type-checking*` (Agda's running information) MUST keep at
+  most its last 10,000 lines, dropping the oldest (and the annotations in them); Agda's
+  empty `*Type-checking*` that is not appended leaves the buffer empty, the title in its
+  mode line.
 - **R47.** `agda2-abort` MUST fail with `agda-error` `Agda is not running` without a session
   and `Agda is not busy` when no command runs; otherwise it drops the queue and sends
   `Cmd_abort` about the buffer's file.
@@ -387,7 +464,7 @@ Totals: 2 provided, 5 hard-coded, 5 out (rows; the functions of R63 and R64 besi
 
 ### Found in the third pass
 
-- **R50.** `InteractionPoints` MUST number the holes only when the buffer's content is the
+- **R50.** `agda2-goals-action` MUST number the holes only when the buffer's content is the
   one the command was sent about (its `content_state` when sent, as R16 has it for
   highlighting): Agda's interaction points are the holes of the file it read, so holes found
   in text edited since (a `?` typed during a long load, a hole deleted) would give a goal
@@ -415,7 +492,7 @@ Totals: 2 provided, 5 hard-coded, 5 out (rows; the functions of R63 and R64 besi
   most 8 ms of the editor's monotonic clock per poll, as the language-server client's are
   (`spec/packages/lsp.md` P1); the rest wait in the inbox for the next poll, which the
   package asks for at once. Loading a large module ends with thousands of
-  `HighlightingInfo` and goal replies printed together; applied in one turn they hold keys
+  highlighting and goal replies printed together; applied in one turn they hold keys
   and frames back for as long as they take, against the core's invariant that input never
   blocks. The order of replies MUST be kept, and a `Ready` prompt counted (R8) only when it
   is applied.
@@ -472,7 +549,7 @@ Totals: 2 provided, 5 hard-coded, 5 out (rows; the functions of R63 and R64 besi
   Agda. The configured program MUST be asked first; Agda's process (R24) is still the
   configured program. With neither answering, the input method's error names both
   failures and R32 goes on without a data directory. Regression: the owner's ragda, a port
-  of Agda that runs `--interaction-json` but answers both with `unimplemented`, left him
+  of Agda that runs `--interaction` but answers both with `unimplemented`, left him
   with no Agda input method and no `lib/prim` before a load.
 - **R62.** When `agda-program-name` names a program other than `agda`, `*Agda Version*`
   (`Cmd_show_version`, R18) MUST say which program runs Agda on a second line, `Run by
@@ -498,6 +575,202 @@ Totals: 2 provided, 5 hard-coded, 5 out (rows; the functions of R63 and R64 besi
 - **R64.** Both MUST fail with `agda-error` `This buffer does not visit an Agda file`
   outside an Agda buffer, and with `bad-input` `NAME takes no arguments` when given any.
 
+### Agda's highlighting files (AGDA-0025)
+
+- **R65.** Agda, sent `Indirect` (R6), writes the highlighting of a command to a file of
+  its own in its temporary directory and names it in
+  `(agda2-highlight-load-and-delete-action "PATH")`, unless the highlighting is only
+  token-based, which it sends inline. Agda's temporary directory MUST be the editor's
+  (R3: `TMPDIR` set to it), so the package knows it. The reader thread MUST read and then
+  delete PATH, as agda2-mode does, only when PATH is absolute, directly in that directory,
+  its name starts `agda2-` (Agda's `agda2-mode…`, ragda's `agda2-highlighting-…`) and it is
+  a regular file, not a link (`link_metadata`, read without following links, at most
+  256 MiB). Any other PATH MUST be neither read nor deleted, and nothing of it applied.
+  The file's form `(REMOVE ANNOTATION...)` is applied as the inline annotations are
+  (R15). This is the only file the package deletes; it writes none (section 5).
+
+### The editing side (2026-12-10, AGDA-0026 to AGDA-0033)
+
+- **R70.** In an Agda buffer `TAB` MUST run `eri-indent` and `S-TAB` `eri-indent-reverse`,
+  as agda2-mode's keymap binds them, in the states where agda2-mode's keys have them under
+  evil: `S-TAB` in every state (layer `agda`), `TAB` in insert state and with evil off only
+  (layers `agda/insert` and `agda/emacs`), since evil's motion state, under every state but
+  insert, takes `TAB` (Emacs's `C-i`) for `evil-jump-forward` (AGDA-0026). Neither key is
+  theirs in another buffer.
+- **R71.** `eri-indent` MUST indent the line of point to the first of eri.el's indentation
+  points, which are, from the lines above it up to and including the first that is not
+  indented (or the first line), blank lines skipped, read upwards: the columns of each
+  line's word starts (a character that is not white space, at the line's start or after
+  white space) left of the least column found on the lines below it; and two columns in
+  from the first line above that is not blank. The line's own indentation is not one; the
+  rest are sorted, those after the indentation first and then from the start; in reverse
+  for `eri-indent-reverse` and for `eri-indent` with a prefix argument. With none nothing
+  changes. Blanks are added, or removed, at the end of the indentation; point after the
+  indentation keeps its character, point in it goes to the new indentation's end. One
+  undo step. A column is a character: a tab counts one (AGDA-0027).
+- **R72.** `agda2-comment-dwim-rest-of-buffer` MUST comment out the lines from point's line
+  to the end of the buffer, `-- ` going in at the least indentation of those that are not
+  blank, or, when every line of them that is not blank starts with `--` after its
+  indentation, take off that `--`, the dashes after it and one blank after them. Blank
+  lines stay as they are. `--` is the comment in every Agda buffer, literate ones too, as
+  agda2-mode's `comment-start`. Point keeps its character (text put in at point goes after
+  it), as under agda2-mode's `save-excursion`. One undo step. A line in a `{- -}` comment is
+  not a comment here (AGDA-0028).
+- **R73.** After each command, a goal of the current buffer whose range is empty (its whole
+  text deleted) MUST be removed, with its number, as agda2-mode's
+  `agda2-protect-goal-markers` deletes the overlay of a goal deleted whole. Undo bringing
+  the text back does not bring the goal back, and an edit that breaks a goal's `{!` or `!}`
+  is not refused (agda2-mode refuses it): the package API has neither (AGDA-0029).
+- **R74.** The setting `agda-input-user-translations` MUST go into the Agda method's table as
+  agda-input.el's `agda-input-user-translations` does: its pairs replace the file's value of
+  that variable, before `agda-input-translations`, through `agda-input-tweak-all` (the key
+  `bb` is typed `\bb`), a key given twice having the translations of both, in order. The
+  table's stamp names them, so that a table cached without them is not used. A change
+  applies when the table is read again (edom started, or the package disabled and enabled
+  again): the package API has no way to drop a table read (AGDA-0030).
+- **R75.** The setting `agda-program-args` MUST be given to Agda after `--interaction`, in
+  its order, read when Agda starts, as agda2-mode's `(cons "--interaction"
+  agda2-program-args)`; unset, Agda gets its own argument alone. Every `Cmd_load` (the
+  package's own after a case split too) MUST carry its value when the command is sent as
+  its last argument, written as agda2-mode's `agda2-list-quote` writes it: `[` then each
+  string quoted as R51 quotes strings, separated by `, `, then `]` (`Cmd_load "/p/A.agda"
+  ["-j8", "--safe"]`; unset, `[]`). There is no `Cmd_compile` to carry it (no compile
+  command). agda2-mode's check before the start, running the program with the same
+  arguments and failing on a non-zero status, is not made: Agda answering the first
+  command is the check (R3). Only the owner sets it (a guarded package's value is refused, `SettingSpec::owner_only`): what Agda
+  is told (`--allow-exec`, ...) is the owner's to say, as the program is (R24). Agda is
+  still started through the choke point after R4's trust check (AGDA-0031).
+- **R76.** `agda2-set-program-version` MUST read `Version: `, offering what agda2-mode's
+  `agda2-get-agda-program-versions` finds: the names of the executable files starting
+  with `agda-` in the absolute directories of the editor's `PATH`, without `agda-`, each
+  once, the directories in order and by name within one; any input is taken. A leading
+  `agda-` is taken off; empty or `agda` names `agda`, anything else `agda-VERSION`. A
+  program not on `PATH` fails with `agda-error` `Could not find PROGRAM`; nothing is run to
+  ask it (the choke point lets the package run only the program configured). The program
+  configured: Agda is stopped as `agda2-quit` stops it, the information buffer removed, and
+  the echo area says `Agda is PROGRAM; the next command starts it again`. Another: the
+  setting MUST stay as it is, since the package API refuses a package's value for a
+  program (`spec/packages/api.md#R28`), and the command fails with `agda-error` `Only the
+  owner sets the program Agda is run with: put (setopt edom-agda-program-name "PROGRAM")
+  (now in the kill ring) in an init file, ...`, that line in the kill ring (AGDA-0031).
+- **R77.** `agda2-display-implicit-arguments` and `agda2-display-irrelevant-arguments` MUST
+  send `ToggleImplicitArgs` (`ToggleIrrelevantArgs`) without a prefix argument, `Show…Args
+  True` with a positive number, and `Show…Args False` with any other, `C-u` among them, as
+  agda2-mode does. The core gives `C-u` as 4 and `C-u C-u` as 16, which agda2-mode tells
+  from the numbers 4 and 16 by their being lists; here a power of 4 is taken for `C-u`s
+  (AGDA-0032).
+
+### Beyond the protocol (2026-12-10, AGDA-0040 to AGDA-0046)
+
+- **R80.** The information buffer MUST be drawn with ANNOTATIONS (R18), as agda2-mode's
+  `agda2-info-action` applies them with `annotation-load`: each annotation inside the text
+  with aspects gets a range of owner `agda-info` with the face R15 gives its first text
+  aspect and its definition site as value, and one per background aspect; an annotation
+  past the end of the text is left out. Appended text is drawn with the annotations of the
+  whole buffer, the oldest dropped with their lines (R46). `*Agda debug*` and the goals
+  panel are drawn the same way. NAME MUST be shown, face `agda-info-title`, by the
+  mode-line segment `agda-info-title` of the information buffer only (agda2-mode's
+  `mode-line-buffer-identification`), and by no other buffer's.
+- **R81.** `agda2-info-goto-definition-keyboard` (`RET`, `M-.`; `RET`, `g d` in normal
+  state) in the information buffer MUST go to the definition site of the range at point,
+  the site's position counted from 1; else to the place named on point's line that point is
+  in, or the line's first, as agda2-mode's `compilation-error-regexp-alist` reads it
+  (`/FILE:LINE.COL`, `-COL` or `-LINE.COL` after it, LINE and COL from 1), as `RET` and
+  `mouse-2` do there (`xref-find-definitions`, `compile-goto-error`). It goes in another
+  window than the information buffer's: a window of the current workspace showing the
+  file, else the selected window if it shows another buffer, else another window of the
+  workspace (one showing an Agda buffer first), else one `display-buffer` would make; the file is visited if no buffer has it; `M-,` comes back. Nothing named:
+  `agda-error` `No definition or place named here`.
+- **R82.** `agda2-compile` (`C-c C-x C-c`) MUST save the file and send `Cmd_compile BACKEND
+  "FILE" ARGS` at the level of a highlighting command (R84), ARGS the owner's
+  `agda-program-args` quoted as R75 says, as agda2-mode's `agda2-compile`.
+  `agda2-backend-cmd` (`C-c C-i`) MUST send, in a goal, `Cmd_backend_hole ID RANGE
+  "TEXT" BACKEND "PAYLOAD"` without saving (agda2-mode's `agda2-goal-cmd`), else
+  `Cmd_backend_top BACKEND "PAYLOAD"` after saving; PAYLOAD is `agda-backend-default-payload`
+  or read with `Payload: `. BACKEND is `agda-backend`, else read with `Backend: `
+  offering `GHC`, `GHCNoMain`, `JS`, `LaTeX`, `QuickLaTeX`, `HTML` in that order, any input
+  taken; `MAlonzo` and `MAlonzoNoMain` are sent as `GHC` and `GHCNoMain`. BACKEND is sent
+  unquoted, as agda2-mode sends it, so it MUST be a word of ASCII letters, digits, `_`
+  and `-`; empty fails with `agda-error` `No backend chosen`, anything else with `Not a
+  backend's name: NAME`, and nothing is sent. Agda busy: R7.
+- **R83.** The package MUST NOT send a command of its own while Agda runs one or one is
+  queued or waits for its prompt; one it sends MUST NOT be the running command, so the
+  owner's next command is sent at once (R7 does not refuse it) and Agda answers it after
+  the package's. The replies before the prompt that ends the package's command MUST go
+  where that command says (R88), not to the information buffer or the file.
+- **R84.** `agda-highlight-level` MUST give the LEVEL of R6 for the commands that
+  highlight: `none` gives `None`, `non-interactive` (the default, agda2-mode's)
+  `NonInteractive`, `interactive` `Interactive`. Highlighting MUST be applied as each line
+  comes, at every level.
+- **R85.** A highlighting item with no aspects (`(FROM TO () ...)`, which Agda sends at the
+  `Interactive` level to take away the `typechecks` of what it has checked) MUST remove
+  the highlighting of owner `agda` between its ends, as annotation.el's
+  `annotation-annotate` with no annotations does: a range inside goes, one across an end
+  is cut back to the part outside.
+- **R86.** `agda2-status-action`'s status (the strings joined with `,`) MUST be shown by the
+  mode-line segment `agda-status` of the Agda buffer of the command sent last, as
+  agda2-mode's `agda2-buffer-external-status` in `mode-line-process`; empty shows nothing.
+  Another buffer's segment is empty. A buffer's status is forgotten when it is killed.
+- **R87.** While a command runs, running information `Checking M (PATH).`, indented by one
+  space per level of imports, MUST be read as Agda starting on M at that depth; the modules
+  as deep or deeper are done. The `BufferJob` text of the file MUST be `checking M`, or
+  `checking M (N done)` with N modules done, and a progress reporter `Agda: ` and that text
+  MUST show from the first such line until the command is done or the session ends.
+  Cancelling the reporter MUST abort the command as `agda2-abort` does.
+- **R88.** `edom-agda-goals-panel` MUST show the buffer `agda-goals` (`agda-goals-mode`,
+  read-only) in a window 40 columns wide to the left of the Agda file's window of the
+  current workspace, and hide it where it shows in that workspace when run again; outside
+  an Agda buffer it shows the file it last showed, else fails with `This buffer does not
+  visit an Agda file`. The panel shows what Agda last listed of the file's goals
+  (`agda2-info-action` with a title starting `*All `, from the owner's commands, or the
+  answer to the package's own request), drawn as R80 says, and the file's name and the
+  title in its mode line (`agda-goals-file`); `No goals known: C-c C-l loads the file.`
+  before any. When it opens while Agda runs, and when a command about its file is done that
+  changed the goals or how they show (goals, give, case split, solve, or a changed status)
+  without listing them, the package MUST ask with `C-c C-?`'s `Cmd_metas AsIs` at R84's
+  level, once Agda is idle, as R83 says, only in a trusted directory (R4). `RET` on a line
+  starting `?N` MUST go to goal N in the file as R81 goes (`Goal ?N is not in the file now;
+  C-c C-l loads it again` if it is not), elsewhere as R81's command.
+- **R89.** `agda2-popup-menu-3` MUST open, with point in a goal, the transient
+  `agda2-goal-menu` of the commands `agda2-command-table` marks `local`, and `agda2-menu`
+  in an Agda buffer the transient `agda2-menu` of those it marks `global`, each in the
+  table's order with its description, a command not defined left out. An entry's key is
+  agda2-mode's without `C-c` and `C-` (`describe-char`, which has no key there, is `u`).
+  Outside a goal: `This command needs point in a goal`. The README's key table and `C-h m`
+  in an Agda buffer MUST list every key of the package's layers with its command.
+
+### ragda's rich information (2026-12-16, AGDA-0047)
+
+- **R90.** Agda MUST be started with `--rich-messages` right after `--interaction`, before
+  the owner's arguments (R75), when the setting `agda-rich-messages` is `t`, or is `auto`
+  (the default, and any value not `t` or nil) and the program (R24) is ragda: its file
+  name (after the last `/`) starts with `ragda`. With nil, or `auto` and another program,
+  it MUST NOT be given: Agda refuses an argument it does not know. It MUST NOT be sent in
+  a load's arguments (R75), which are Agda's options; ragda refuses it there. The value is
+  read when Agda starts.
+- **R91.** The annotations of an information text (R80) MUST be drawn with the faces of the
+  file's highlighting for every kind ragda gives a name (`function`, `datatype`, `record`,
+  `inductiveconstructor`, `coinductiveconstructor`, `field`, `postulate`, `primitive`,
+  `macro`, `generalizable`, `bound`, ...), as R15 chooses between them; `hole` (`?N`) MUST be
+  drawn with `agda-goal`, as the file's goals are; `mismatch` MUST be drawn with
+  `agda-mismatch` as a range of its own after the others of its annotation, so that it
+  underlines and tints what it marks while the face of its kind still colours the text. An
+  annotation's definition site is followed (R81) whatever its other aspects.
+- **R92.** An annotation with the aspect `section` MUST be drawn with `agda-section` as a
+  heading, of the section named by its note (else by its text, without a final `:`), which
+  runs to the next heading or the end of the text. `edom-agda-section-toggle` (`TAB` in the
+  information buffer and the goals panel) MUST fold the section of the last heading at or
+  before the end of point's line, or open it: folded, the lines after the heading's line up
+  to the next heading's line (or the text's last line break) are left out of the buffer,
+  the annotations after them move up with the text and those in them are not drawn, ` …` is
+  drawn after the heading (not in the text), and point goes to the start of the heading's
+  line. A section with no line after its heading's (`Goal: TYPE` before `Have:`) does not
+  fold. A fold MUST be kept by the section's name, for the information buffer and the panel
+  apart, and applied to every text they show next until `TAB` opens it; the text Agda sent
+  is kept whole, so appended text (R46) and an opened section are Agda's. Nothing folded,
+  the buffer is Agda's text byte for byte (R18). Outside a section: `agda-error` `No section
+  here`.
+
 ## 5. State and persistence
 
 In memory: the session (process, inbox, prompts seen, commands sent, the running command,
@@ -513,7 +786,15 @@ The session's states: none → running (the first command starts the process) �
 state → none on `agda2-quit`, `agda2-restart`, the process's end or a failed write. A
 running command is done when Agda has printed one prompt more than the commands sent before
 it; a queued command runs when none runs and its buffer still exists. Nothing is written by the package (the input method's
-cache is the core's). Agda writes its own `.agdai` files.
+cache is the core's); the only file it deletes is Agda's highlighting file in the
+temporary directory, once read (R65). Agda writes its own `.agdai` files and those
+highlighting files. Kept with the session besides: Agda's status (`agda2-status-action`),
+the annotations of the information buffer and of `*Agda debug*` (R18), and the replies
+waiting for the prompt (R8). Kept by the package beside the session (AGDA-0040 on): Agda's
+status per Agda buffer (R86), the modules of the running load (R87), and the goals panel's
+buffer, file, Agda's last listing of each Agda buffer's goals and the request it waits on
+(R88); the text Agda last sent the information buffer, whole, and the names of the sections
+folded in it and in the panel (R92).
 
 ## 6. Errors
 
@@ -543,7 +824,9 @@ Checking a file runs its macros and tactics (and, with `--allow-exec`, programs)
 is sent in a directory the owner has not trusted (R4; SEC-0005), and the process is marked as
 running that directory's code. It runs as principal `agda`, which may run only `agda` and
 the owner's `agda-program-name` (no package's code can set it, `spec/packages/api.md#R28`).
-The input method reads Agda's Lisp as data, never evaluating it (R21).
+The input method reads Agda's Lisp as data, never evaluating it (R21), and so does the
+reader of Agda's replies (R8). The package's principal may delete files in the editor's
+temporary directory, for Agda's highlighting files only (R65).
 
 Attackers that reach the package:
 
@@ -558,7 +841,10 @@ Attackers that reach the package:
   trusted as that code, but its replies are bounded all the same: lines at most 256 MiB
   (R41), ranges clamped (R15, R43), edits only of goals still intact (R44) and only in the
   running command's buffer (R42). A definition site may name any file; `g d` opens it as
-  `find-file` would, reading it, never running it. `JumpToError` opens nothing (R42).
+  `find-file` would, reading it, never running it. `agda2-goto` opens nothing (R42). A
+  highlighting file Agda names is read and deleted only if it is a regular file of Agda's
+  name directly in the temporary directory (R65), so a reply naming another path cannot
+  make the package read or delete it.
 - **Edits during a check.** A load of a large project takes minutes; goals are numbered
   only against the text Agda read (R50), so Agda's later edits land in the hole it means.
 - **A directory the owner stops trusting**: Agda started there, or checking a file there,
@@ -576,7 +862,7 @@ Attackers that reach the package:
   build; not a bench).
 - **P3.** A `g d` with the scope ready (R29) answers within the command: under 2 ms on
   cubical's `HLevels.agda` in a debug build (AGDA-0018; not a bench).
-- **P4.** Applying a `HighlightingInfo` of N items adds at most N × (1 + the background
+- **P4.** Applying highlighting of N items adds at most N × (1 + the background
   aspects) ranges on the editor's thread; not bounded further, not measured.
 
 ## 9. Conformance
@@ -593,8 +879,8 @@ Tests in `tests/agda.rs` (T), `tests/faces.rs` (F), unit tests in
 | R5 | T `load_goals_case_split_give_refine_and_the_information_window` |
 | R6 | U `protocol.rs::strings_are_quoted_as_agda2_mode_quotes_them`, `commands_and_ranges_are_written_as_iotcm_lines` |
 | R7 | T `a_busy_agda_refuses_another_command` |
-| R8 | U `protocol.rs::prompts_and_lines_are_split_wherever_the_output_is_cut`, `replies_are_parsed` |
-| R9 | U `lib.rs::prefix_arguments_choose_the_normalisation` |
+| R8 | U `protocol.rs::prompts_and_lines_are_split_wherever_the_output_is_cut`, `responses_are_read_as_data`; R `every_recorded_reply_is_shown_as_agda2_mode_shows_it`; T `load_goals_case_split_give_refine_and_the_information_window` (the lines sent, as recorded from Agda) |
+| R9 | U `lib.rs::prefix_arguments_choose_the_normalisation`; E `prefix_arguments_choose_what_agda2_mode_sends` (give, refine, auto, the goal and its context, the helper's type) |
 | R10 | S `a_restart_stops_agda_keeps_the_goals_and_the_next_command_starts_it` (restart); abort and quit unchecked here (R40, R47) |
 | R11 | T `load_goals_case_split_give_refine_and_the_information_window`; U `goals.rs::holes_outside_comments_and_strings_in_order`, `literate_files_have_holes_in_their_code_only` |
 | R12 | T `load_goals_case_split_give_refine_and_the_information_window` |
@@ -603,13 +889,13 @@ Tests in `tests/agda.rs` (T), `tests/faces.rs` (F), unit tests in
 | R15 | F `agdas_aspects_take_the_syntax_colours_and_problems_a_background`; T `agda_on_a_tiny_file` (real) |
 | R16 | unchecked |
 | R17 | S `the_effect_classes_say_what_the_commands_may_do`; T `goto_definition_before_a_load_reads_the_file` (`C-u M-.` loads first), `g_d_is_agdas_in_normal_state_and_typing_elsewhere`, `g_d_and_back_work_with_the_lsp_package_disabled`, `goto_definition_with_the_real_agda`, `goto_definition_past_an_error_with_the_real_agda` (real) |
-| R18 | U `protocol.rs::the_information_texts_follow_the_emacs_mode` |
+| R18 | R `every_recorded_reply_is_shown_as_agda2_mode_shows_it` (every `agda2-info-action` of the sessions recorded from Agda 2.9.0 and ragda: title, text and annotations); T `load_goals_case_split_give_refine_and_the_information_window`; `*Agda debug*` unchecked |
 | R19 | T `load_goals_case_split_give_refine_and_the_information_window` |
 | R20 | T `the_information_buffer_follows_the_load_to_another_workspace`, `a_load_in_a_hidden_workspace_leaves_the_visible_one_alone`; W `information_stays_in_the_files_workspace_while_the_owner_is_in_another`, `information_stays_in_the_files_workspace_with_the_real_agda` (real), `a_frame_showing_the_file_elsewhere_does_not_take_the_information`, `a_command_run_from_a_guest_window_answers_beside_it`; Fi `another_workspaces_windows_are_never_resized` |
 | R21 | U `input.rs::the_translation_lists_and_tweaks_are_read`; T `the_installed_agdas_input_table` (real), `the_input_method_translates_as_quail_does`; `core/src/input_method/mod.rs::tests::a_program_that_hangs_is_stopped_at_the_limit` (the 30 s limit) |
 | R22 | T `the_input_method_is_for_insert_state_and_one_undo_step`, `the_input_method_is_opt_in_elsewhere` |
 | R23 | F `the_faces_come_and_go_with_the_package`; T `the_agda_input_method_comes_and_goes_with_the_package` |
-| R24 | T `the_program_is_the_owners_setting` |
+| R24 | T `the_program_is_the_owners_setting`; E `the_owners_arguments_follow_agdas_own_and_go_with_each_load` |
 | R25 | unchecked |
 | R26 | T `the_information_buffer_follows_the_load_to_another_workspace`; W `information_stays_in_the_files_workspace_while_the_owner_is_in_another` |
 | R27 | T `goto_definition_before_a_load_reads_the_file`, `goto_definition_follows_agda_while_its_highlighting_is_current`; G `goto_definitions_in_the_file_without_agda`, `goto_definitions_in_imported_modules`, `several_definitions_are_offered_in_a_list`, `a_name_not_found_says_how_to_find_it`, `goto_comes_back_with_m_comma`, `goto_with_g_d_in_evils_normal_state`; `No name at point` unchecked |
@@ -626,11 +912,11 @@ Tests in `tests/agda.rs` (T), `tests/faces.rs` (F), unit tests in
 | R38 | unchecked |
 | R39 | unchecked |
 | R40 | S `quitting_drops_a_pending_goto`, `restarting_drops_a_pending_goto`, `the_end_of_agda_drops_a_pending_goto`, `an_abort_drops_a_pending_goto` |
-| R41 | U `protocol.rs::replies_are_parsed` (unknown lines), `protocol.rs::a_line_over_the_limit_is_dropped_up_to_its_break` (the limit); the message unchecked |
+| R41 | U `protocol.rs::responses_are_read_as_data` (unknown lines), `protocol.rs::a_line_over_the_limit_is_dropped_up_to_its_break` (the limit); the message unchecked |
 | R42 | unchecked |
 | R43 | unchecked |
 | R44 | T `load_goals_case_split_give_refine_and_the_information_window` (intact goals); S `a_reply_about_a_goal_no_longer_intact_is_dropped` (a `SolveAll`; `GiveAction` and `MakeCase` unchecked) |
-| R45 | U `lib.rs::prefix_arguments_choose_the_normalisation` (`AsIs` with 4, compute's 16 and others unchecked) |
+| R45 | U `lib.rs::prefix_arguments_choose_the_normalisation`; E `prefix_arguments_choose_what_agda2_mode_sends` (`AsIs` with none, 4, 16 and 64); compute's 16 and others unchecked |
 | R46 | U `lib.rs::running_information_keeps_its_last_lines` |
 | R47 | unchecked |
 | R48 | S `a_restart_stops_agda_keeps_the_goals_and_the_next_command_starts_it` |
@@ -647,17 +933,40 @@ Tests in `tests/agda.rs` (T), `tests/faces.rs` (F), unit tests in
 | R61 | T `the_input_method_falls_back_to_agda_when_the_owners_program_cannot_locate`; G `agdas_own_library_falls_back_to_agda_when_the_owners_program_cannot_say`; neither answering unchecked |
 | R62 | T `the_version_says_which_program_runs_agda`, `a_version_not_answered_yet_names_the_program_only`, `plain_agdas_version_is_as_agda_says_it`; the limit, the cut and a program not found unchecked |
 | R63, R64 | T `the_goals_and_the_goal_at_point_are_registry_functions` |
+| R65 | R `only_agdas_own_highlighting_files_are_read_and_deleted`, `every_recorded_reply_is_shown_as_agda2_mode_shows_it` (the recorded files deleted); U `protocol.rs::a_highlighting_file_is_read`; a link in place of the file unchecked (the test file system has none) |
+| R70 | E `tab_and_s_tab_indent_in_the_states_agda2_mode_has_them` |
+| R71 | U `editing.rs::the_indentation_points_are_eris`; E `tab_cycles_the_indentation_and_keeps_point_in_the_text` |
+| R72 | U `editing.rs::comments_go_in_at_the_least_indentation_and_come_out_when_all_are_comments`; E `the_rest_of_the_buffer_is_commented_out_and_in_again` |
+| R73 | E `a_goal_deleted_whole_goes_with_its_number` |
+| R74 | E `the_owners_translations_come_first_in_the_agda_input_method`; the stamp unchecked |
+| R75 | E `the_owners_arguments_follow_agdas_own_and_go_with_each_load`; U `editing.rs::arguments_are_listed_as_agda2_list_quote_lists_them`; the load after a case split unchecked |
+| R76 | U `editing.rs::a_version_names_agda_dash_version`; E `the_versions_offered_are_the_agda_programs_on_path` |
+| R77 | U `editing.rs::a_prefix_argument_shows_or_hides_arguments`; E `prefix_arguments_choose_what_agda2_mode_sends` |
+| R80 | Fe `the_information_buffer_is_drawn_with_agdas_annotations_under_its_title`; R `every_recorded_reply_is_shown_as_agda2_mode_shows_it` (the title in the mode line, every annotation drawn); U `info.rs::aspects_take_the_faces_of_the_files_highlighting` |
+| R81 | Fe `a_name_in_the_information_buffer_goes_to_its_definition`, `a_place_agda_names_in_its_answer_is_gone_to`; U `info.rs::places_are_read_as_agda2_modes_information_buffer_reads_them` |
+| R82 | Fe `compile_sends_the_backend_set_or_asked_for`, `the_backend_command_in_a_goal_sends_the_goal`; U `compile.rs::a_backend_is_one_word_and_agda2_modes_old_names_are_the_new` |
+| R83 | Fe `the_goals_panel_lists_the_goals_and_keeps_them_current` |
+| R84 | Fe `interactive_highlighting_comes_while_agda_checks_and_goes_when_it_is_done` |
+| R85 | Fe `interactive_highlighting_comes_while_agda_checks_and_goes_when_it_is_done`, `an_annotation_without_aspects_takes_away_what_is_under_it` |
+| R86 | Fe `agdas_status_is_in_the_files_mode_line`, `the_goals_panel_lists_the_goals_and_keeps_them_current` |
+| R87 | Fe `the_modules_checked_show_while_agda_loads_and_a_cancel_aborts`; U `progress.rs::modules_are_done_when_agda_goes_back_up_from_them` |
+| R88 | Fe `the_goals_panel_lists_the_goals_and_keeps_them_current`; U `panel.rs::a_line_of_the_listing_names_its_goal`; the trust check and a goal gone unchecked |
+| R89 | Fe `the_goal_menu_and_the_main_menu_are_agda2_modes`, `the_readmes_keys_are_the_keys` |
+| R90 | R `rich_messages_are_asked_of_ragda_only_unless_set`, `ragdas_rich_messages_are_drawn_by_kind_with_mismatches_and_folding_sections` |
+| R91 | R `ragdas_rich_messages_are_drawn_by_kind_with_mismatches_and_folding_sections` (the session recorded from ragda with `--rich-messages`); U `info.rs::ragdas_rich_aspects_take_a_heading_a_goal_and_a_mismatch_face` |
+| R92 | R `ragdas_rich_messages_are_drawn_by_kind_with_mismatches_and_folding_sections`; U `sections.rs::a_folded_section_keeps_its_heading_line_and_moves_what_follows`; the panel's folds and `No section here` unchecked |
 | P1 | unchecked |
 | P2 | unchecked |
 | P3 | unchecked |
 | P4 | unchecked |
 
 G is `tests/goto.rs`, S `tests/session.rs`, W
-`tests/workspaces.rs`, Fi `tests/fit.rs`.
+`tests/workspaces.rs`, Fi `tests/fit.rs`, R `tests/replay.rs`, E `tests/editing.rs`, Fe
+`tests/features.rs`.
 
 Unchecked: R4, R14, R16, R25, R34, R38, R39, R42, R43, R47, R49, R50, R52 to R57, P1, P2, P3,
 P4; in part:
-R10, R27, R28, R29, R30, R32, R33, R36, R37, R41, R44, R45.
+R10, R27, R28, R29, R30, R32, R33, R36, R37, R41, R44, R45, R88, R92.
 
 ### Tests to tag
 
@@ -701,7 +1010,7 @@ minutes first (AGDA-0014, superseded by AGDA-0018) is R27.
   range is at least 4 characters, starting `{!` and ending `!}`, so `goal.end - 2` can no
   longer underflow and a goal the owner broke is left alone
   (`session.rs::a_reply_about_a_goal_no_longer_intact_is_dropped`).
-- **D8** (resolved). R46: `*Type-checking*` keeps its title and the last 10,000 lines of
+- **D8** (resolved). R46: `*Type-checking*` keeps its title (now in the mode line, R80) and the last 10,000 lines of
   running information (`lib.rs::running_information_keeps_its_last_lines`).
 - **D9** (resolved, AGDA-0021). `agda2-goto-definition-keyboard` is now `external` (with a
   prefix argument it runs Agda, as `lsp-find-definition`, also `external`, runs a server)

@@ -217,6 +217,8 @@ impl Tweak {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgdaInput {
     translations: Vec<Pair>,
+    /// How many of `translations`, the first, are the file's `agda-input-user-translations`.
+    user: usize,
     tweak_all: Tweak,
     inherit: Vec<(String, Tweak)>,
     /// Entries of the translation lists that were not understood.
@@ -230,6 +232,7 @@ fn read_agda_input(text: &str) -> Option<AgdaInput> {
     let mut translations = definition(&forms, "agda-input-user-translations")
         .map(|form| translation_list(form, &mut skipped))
         .unwrap_or_default();
+    let user = translations.len();
     let own = definition(&forms, "agda-input-translations")?;
     translations.extend(translation_list(own, &mut skipped));
     if translations.is_empty() {
@@ -253,6 +256,7 @@ fn read_agda_input(text: &str) -> Option<AgdaInput> {
     }
     Some(AgdaInput {
         translations,
+        user,
         tweak_all,
         inherit,
         skipped,
@@ -287,6 +291,8 @@ fn build_pairs(agda: &AgdaInput, inherited: &HashMap<String, Vec<Pair>>) -> Vec<
 /// is, found with `agda --emacs-mode locate`, run as the agda package.
 pub(crate) struct AgdaSource {
     pub(crate) program: String,
+    /// The owner's `agda-input-user-translations` (spec R74), which come first.
+    user: Vec<Pair>,
     input: Option<(PathBuf, Vec<u8>)>,
 }
 
@@ -294,8 +300,30 @@ impl AgdaSource {
     pub(crate) fn new(program: String) -> AgdaSource {
         AgdaSource {
             program,
+            user: Vec::new(),
             input: None,
         }
+    }
+
+    /// The same source with the owner's translations `user`, which go before agda-input.el's
+    /// own as its `agda-input-user-translations` do (spec R74).
+    pub(crate) fn user(self, user: Vec<Pair>) -> AgdaSource {
+        AgdaSource { user, ..self }
+    }
+
+    /// The owner's translations as bytes, for the stamp: a table read with other ones is
+    /// not the one cached.
+    fn user_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (key, translations) in &self.user {
+            bytes.extend_from_slice(key.as_bytes());
+            for t in translations {
+                bytes.push(0);
+                bytes.extend_from_slice(t.as_bytes());
+            }
+            bytes.push(1);
+        }
+        bytes
     }
 }
 
@@ -325,12 +353,15 @@ impl InputSource for AgdaSource {
         for program in crate::lookup_programs(&self.program) {
             match locate_input(load, program) {
                 Ok((path, input)) => {
-                    let stamp = format!(
+                    let mut stamp = format!(
                         "{} {} {:016x}",
                         path.display(),
                         input.len(),
                         fingerprint(&input)
                     );
+                    if !self.user.is_empty() {
+                        stamp.push_str(&format!(" user {:016x}", fingerprint(&self.user_bytes())));
+                    }
                     self.input = Some((path, input));
                     return Ok(stamp);
                 }
@@ -351,8 +382,14 @@ impl InputSource for AgdaSource {
             .input
             .as_ref()
             .ok_or_else(|| "agda-input.el was not found".to_owned())?;
-        let agda = read_agda_input(&String::from_utf8_lossy(input))
+        let mut agda = read_agda_input(&String::from_utf8_lossy(input))
             .ok_or_else(|| format!("No translations found in {}", path.display()))?;
+        // The owner's value of agda-input-user-translations replaces the file's (nil), and
+        // comes before agda-input-translations (R74).
+        if !self.user.is_empty() {
+            agda.translations
+                .splice(0..agda.user, self.user.iter().cloned());
+        }
         let mut inherited: HashMap<String, Vec<Pair>> = HashMap::new();
         if let Some((name, pairs)) = load.parent_pairs() {
             inherited.insert(name.to_owned(), pairs.to_vec());

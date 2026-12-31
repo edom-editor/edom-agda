@@ -8,7 +8,7 @@
 //! owner's `s-l`) before any reply is applied, and only then lets the replies in. B's
 //! windows must be as they were, none of them showing `*Agda information*`, and A must
 //! show it beside the file. Agda is a fake that answers as Agda 2.9 does (its prompt
-//! printed when it starts and after every command's replies, as `agda --interaction-json`
+//! printed when it starts and after every command's replies, as `agda --interaction`
 //! printed them when run by hand), and, where it is installed, the real Agda.
 
 use edom_api::host::Host;
@@ -41,16 +41,11 @@ three : ℕ
 three = ?
 ";
 
-const SESSION: &str = include_str!("fixtures/agda-session.jsonl");
+use crate::transcript::{answer, transcript, PROMPT};
 
 /// The replies to each command of the recorded session, each with Agda's prompt after it.
 fn replies() -> Vec<String> {
-    SESSION
-        .split("JSON> ")
-        .skip(1)
-        .filter(|block| !block.is_empty())
-        .map(|block| format!("{block}JSON> "))
-        .collect()
+    transcript("agda", "tiny").replies
 }
 
 pub(crate) fn says(text: &str) -> FakePipeReply {
@@ -115,13 +110,14 @@ pub(crate) fn fake(script: Script) -> (Editor, BufferId) {
     let mut ed = agda_editor();
     let fs = Arc::new(MemFs::new());
     fs.add_file("/proj/Tiny.agda", TINY);
+    transcript("agda", "tiny").add_files(&fs);
     ed.set_file_system(fs);
     let processes = Arc::new(MemProcesses::new());
     processes.piped_program("agda", move |_| {
         let script = script.clone();
         let mut piped = FakePiped::new(move |input| script(&String::from_utf8_lossy(input)));
         // Agda prints its prompt when it starts, before any command.
-        piped.start = b"JSON> ".to_vec();
+        piped.start = PROMPT.as_bytes().to_vec();
         piped
     });
     ed.set_process_runner(processes);
@@ -270,12 +266,12 @@ fn information_after_the_prompt_goes_to_the_last_commands_workspace() {
             return FakePipeReply::default();
         }
         let load = replies().swap_remove(0);
-        let lines: Vec<&str> = load.trim_end_matches("JSON> ").lines().collect();
+        let lines: Vec<&str> = load.trim_end_matches(PROMPT).lines().collect();
         let (goals, rest): (Vec<&str>, Vec<&str>) = lines
             .into_iter()
-            .partition(|line| line.contains("\"AllGoalsWarnings\""));
+            .partition(|line| line.contains("\"*All Goals*\""));
         assert_eq!(goals.len(), 1);
-        says(&format!("{}\nJSON> {}\n", rest.join("\n"), goals[0]))
+        says(&format!("{}\n{PROMPT}{}\n", rest.join("\n"), goals[0]))
     });
     let (mut ed, file) = fake(late);
     let places = places(&mut ed);
@@ -297,20 +293,17 @@ fn a_queued_command_answers_in_the_files_workspace() {
         if input.contains("Cmd_load") {
             says(&replies().swap_remove(0))
         } else if input.contains("Cmd_solveAll") {
-            says(concat!(
-                r#"{"kind":"SolveAll","solutions":[{"interactionPoint":2,"#,
-                r#""expression":"zero"}]}"#,
-                "\nJSON> "
-            ))
+            says(&answer(&[
+                r#"((last . 2) . (agda2-solveAll-action '(2 "zero")))"#,
+                "((last . 1) . (agda2-goals-action '(0 1 2)))",
+            ]))
         } else if input.contains("Cmd_give") {
-            says(concat!(
-                r#"{"giveResult":{"paren":false},"interactionPoint":{"id":2,"range":[]},"kind":"GiveAction"}"#,
-                "\n",
-                r#"{"kind":"Status","status":{"checked":false,"showImplicitArguments":false,"showIrrelevantArguments":false}}"#,
-                "\n",
-                r#"{"info":{"errors":[],"invisibleGoals":[],"kind":"AllGoalsWarnings","visibleGoals":[],"warnings":[]},"kind":"DisplayInfo"}"#,
-                "\nJSON> "
-            ))
+            says(&answer(&[
+                "(agda2-give-action 2 'no-paren)",
+                r#"(agda2-status-action "")"#,
+                r#"(agda2-info-action "*All Done*" "" nil)"#,
+                "((last . 1) . (agda2-goals-action '(0 1)))",
+            ]))
         } else {
             FakePipeReply::default()
         }
@@ -341,13 +334,13 @@ fn agda_ending_with_an_error_while_the_owner_is_elsewhere_leaves_that_workspace_
         }
         FakePipeReply {
             stdout: concat!(
-                r#"{"kind":"Status","status":{"checked":false,"showImplicitArguments":false,"showIrrelevantArguments":false}}"#,
+                r#"(agda2-status-action "")"#,
                 "\n",
-                r#"{"kind":"ClearRunningInfo"}"#,
+                r#"(agda2-info-action "*Type-checking*" "" nil)"#,
                 "\n",
-                r#"{"debugLevel":1,"kind":"RunningInfo","message":"Checking Tiny (/proj/Tiny.agda)."}"#,
+                r#"(agda2-info-action "*Type-checking*" "Checking Tiny (/proj/Tiny.agda)." t)"#,
                 "\n",
-                r#"{"info":{"error":{"message":"/proj/Tiny.agda:1.1-7: error: [InternalError]"},"kind":"Error","warnings":[]},"kind":"DisplayInfo"}"#,
+                r#"(agda2-info-action "*Error*" "/proj/Tiny.agda:1.1-7: error: [InternalError]" nil)"#,
                 "\n"
             )
             .as_bytes()

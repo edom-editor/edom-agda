@@ -4,7 +4,14 @@
 //! the problems and the goals are drawn behind the text, in hues tinted into the theme's
 //! background only as far as keeps its text readable.
 
-use edom_api::{FaceColor, FaceSpec};
+use edom_api::{FaceColor, FaceSpec, Underline};
+
+/// The face of ragda's `mismatch` aspect (`--rich-messages`): the first subterms that
+/// differ in a type mismatch, drawn over the face of what they are (R91).
+pub const AGDA_MISMATCH_FACE: &str = "agda-mismatch";
+/// The face of ragda's `section` aspect: a section's heading in the information buffer
+/// and the goals panel (R92).
+pub const AGDA_SECTION_FACE: &str = "agda-section";
 
 /// A face of an aspect that colours text: the syntax face it inherits.
 const TEXT: [(&str, &str); 21] = [
@@ -70,5 +77,27 @@ pub fn faces() -> Vec<FaceSpec> {
             },
         )
     });
-    text.chain(backgrounds).collect()
+    // ragda's two aspects of `--rich-messages`, in information buffers only. The mismatch
+    // sets no text colour, so the face of what it is (a postulate, a bound name) shows
+    // through it: an underline and the error's tint mark it.
+    let rich = [
+        FaceSpec::new(
+            AGDA_MISMATCH_FACE,
+            "Where the two sides of a type mismatch first differ (ragda's --rich-messages).",
+        )
+        .underline(Underline::Line, FaceColor::theme("error"))
+        .background(FaceColor::Tint {
+            light: 0x00FF_B8B8,
+            dark: 0x007A_1F1F,
+        })
+        .bold(true),
+        FaceSpec::new(
+            AGDA_SECTION_FACE,
+            "A section's heading in Agda's information (ragda's --rich-messages): \
+             Goal, Context, Errors, ...; TAB folds the section.",
+        )
+        .inherit("section-heading")
+        .bold(true),
+    ];
+    text.chain(backgrounds).chain(rich).collect()
 }

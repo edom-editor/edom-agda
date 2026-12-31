@@ -1,5 +1,5 @@
 //! The agda package: Agda's front end against a fake Agda (a scripted piped program of `MemProcesses` that
-//! replays a recorded `agda --interaction-json` session, `fixtures/agda-session.jsonl`), and
+//! replays a session recorded from `agda --interaction`, `fixtures/agda/tiny.*`), and
 //! against the real Agda on a tiny file when it is installed (skipped, saying so, when it is
 //! not). Also the Agda input method, with a table given here and with the installed Agda's.
 
@@ -37,7 +37,7 @@ three : ℕ
 three = ?
 ";
 
-const SESSION: &str = include_str!("fixtures/agda-session.jsonl");
+use crate::transcript::{answer, transcript, PROMPT};
 
 fn type_str(ed: &mut Editor, text: &str) {
     for c in text.chars() {
@@ -59,17 +59,6 @@ fn wait_until(ed: &mut Editor, what: &str, secs: u64, done: impl Fn(&Editor) -> 
         );
         std::thread::sleep(Duration::from_millis(2));
     }
-}
-
-/// The replies to each command, in order, as Agda printed them (with its prompt after
-/// each).
-fn replies() -> Vec<String> {
-    SESSION
-        .split("JSON> ")
-        .skip(1)
-        .filter(|block| !block.is_empty())
-        .map(|block| format!("{block}JSON> "))
-        .collect()
 }
 
 struct Fixture {
@@ -94,26 +83,15 @@ fn fixture() -> Fixture {
     let fs = Arc::new(MemFs::new());
     fs.add_file("/proj/Tiny.agda", TINY);
     fs.add_file("/proj/Two.agda", TINY);
+    let session = transcript("agda", "tiny");
+    session.add_files(&fs);
     ed.set_file_system(fs);
     let processes = Arc::new(MemProcesses::new());
     let sent: Arc<Mutex<Vec<String>>> = Arc::default();
     let log = sent.clone();
     processes.piped_program("agda", move |command| {
-        assert_eq!(command.args, ["--interaction-json"]);
-        let log = log.clone();
-        let mut replies = replies().into_iter();
-        let mut piped = FakePiped::new(move |input| {
-            log.lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(input).into_owned());
-            FakePipeReply {
-                stdout: replies.next().unwrap_or_default().into_bytes(),
-                stderr: Vec::new(),
-                exit: None,
-            }
-        });
-        piped.start = b"JSON> ".to_vec();
-        piped
+        assert_eq!(command.args, ["--interaction"]);
+        session.replay(Some(log.clone()))
     });
     ed.set_process_runner(processes);
     ed.trust_directory(Path::new("/proj"), false).unwrap();
@@ -125,7 +103,7 @@ fn sent_commands(sent: &Mutex<Vec<String>>) -> Vec<String> {
         .unwrap()
         .iter()
         .map(|line| {
-            let command = line.split(" Direct (").nth(1).unwrap_or(line);
+            let command = line.split(" Indirect (").nth(1).unwrap_or(line);
             command.split(' ').next().unwrap_or("").to_owned()
         })
         .collect()
@@ -211,7 +189,7 @@ fn g_d_is_agdas_in_normal_state_and_typing_elsewhere() {
 }
 
 // spec: packages/agda#R5, packages/agda#R11, packages/agda#R12, packages/agda#R13, packages/agda#R44
-// spec: packages/agda#R19
+// spec: packages/agda#R19, packages/agda#R8, packages/agda#R18
 #[test]
 fn load_goals_case_split_give_refine_and_the_information_window() {
     let Fixture { mut ed, sent } = fixture();
@@ -253,7 +231,7 @@ fn load_goals_case_split_give_refine_and_the_information_window() {
         .iter()
         .any(|r| r.face.as_deref() == Some("agda-inductiveconstructor")));
     assert_eq!(ed.api().agda_info_title(), "*All Goals*");
-    assert_eq!(info_text(&ed), "*All Goals*\n?0 : ℕ\n?1 : A\n?2 : ℕ\n");
+    assert_eq!(info_text(&ed), "?0 : ℕ\n?1 : A\n?2 : ℕ\n");
     let info = ed.find_buffer(AGDA_INFO_BUFFER).unwrap();
     assert_eq!(ed.major_mode(info), Some("agda2-info-mode"));
     assert!(ed.derived_mode_p(info, "special-mode"));
@@ -289,10 +267,7 @@ fn load_goals_case_split_give_refine_and_the_information_window() {
         idle(ed) && ed.view().agda_info_title() == "*Goal type etc.*"
     });
     let shown = info_text(&ed);
-    assert!(
-        shown.starts_with("*Goal type etc.*\nGoal: ℕ\n———— Context"),
-        "{shown}"
-    );
+    assert!(shown.starts_with("Goal: ℕ\n———— Context"), "{shown}");
     assert!(shown.ends_with("\nn : ℕ\nm : ℕ\n"), "{shown}");
     assert_eq!(ed.windows().len(), 2, "the information window is reused");
 
@@ -345,14 +320,14 @@ fn load_goals_case_split_give_refine_and_the_information_window() {
     wait_until(&mut ed, "the inferred type", 10, |ed| {
         idle(ed) && ed.view().agda_info_title() == "*Inferred Type*"
     });
-    assert_eq!(info_text(&ed), "*Inferred Type*\nℕ\n");
+    assert_eq!(info_text(&ed), "ℕ\n");
     keys(&mut ed, "C-c C-n");
     type_str(&mut ed, "id (suc zero)");
     keys(&mut ed, "RET");
     wait_until(&mut ed, "the normal form", 10, |ed| {
         idle(ed) && ed.view().agda_info_title() == "*Normal Form*"
     });
-    assert_eq!(info_text(&ed), "*Normal Form*\nsuc zero\n");
+    assert_eq!(info_text(&ed), "suc zero\n");
 
     assert_eq!(
         sent_commands(&sent),
@@ -367,18 +342,10 @@ fn load_goals_case_split_give_refine_and_the_information_window() {
             "Cmd_compute_toplevel",
         ]
     );
+    // Each line exactly as it was sent to the real Agda when the session was recorded,
+    // as agda2-mode writes them.
     let lines = sent.lock().unwrap().clone();
-    assert!(lines[0].starts_with(
-        "IOTCM \"/proj/Tiny.agda\" NonInteractive Direct (Cmd_load \"/proj/Tiny.agda\" [])"
-    ));
-    assert!(
-        lines[2]
-            .contains("(Cmd_make_case 0 (intervalsToRange (Just (mkAbsolute \"/proj/Tiny.agda\"))"),
-        "{}",
-        lines[2]
-    );
-    assert!(lines[2].ends_with(" \" m\")\n"), "{}", lines[2]);
-    assert!(lines[6].ends_with("(Cmd_infer_toplevel Simplified \"suc zero\")\n"));
+    assert_eq!(lines, transcript("agda", "tiny").sent);
 }
 
 /// A load that finishes while another workspace is on screen splits nothing there: the
@@ -1152,22 +1119,27 @@ fn version_editor(program: &str, version: edom_core::FakeRun) -> (Editor, Arc<Me
     fs.set_mode(&bin, 0o755);
     ed.set_file_system(fs);
     let processes = Arc::new(MemProcesses::new());
-    processes.piped_program(program, |command| {
-        assert_eq!(command.args, ["--interaction-json"]);
+    // ragda is asked for its rich information too (R90).
+    let mut expected = vec!["--interaction".to_owned()];
+    if edom_agda::is_ragda(program) {
+        expected.push("--rich-messages".to_owned());
+    }
+    processes.piped_program(program, move |command| {
+        assert_eq!(command.args, expected);
         let mut piped = FakePiped::new(|input| FakePipeReply {
             stdout: if String::from_utf8_lossy(input).contains("Cmd_show_version") {
-                concat!(
-                    r#"{"kind":"DisplayInfo","info":{"kind":"Version","version":"2.9.0"}}"#,
-                    "\nJSON> "
-                )
-                .as_bytes()
-                .to_vec()
+                // As ragda and Agda 2.9.0 answer it (fixtures/*/commands.out).
+                answer(&[
+                    r#"(agda2-status-action "")"#,
+                    r#"(agda2-info-action "*Agda Version*" "Agda version 2.9.0" nil)"#,
+                ])
+                .into_bytes()
             } else {
-                b"JSON> ".to_vec()
+                PROMPT.as_bytes().to_vec()
             },
             ..FakePipeReply::default()
         });
-        piped.start = b"JSON> ".to_vec();
+        piped.start = PROMPT.as_bytes().to_vec();
         piped
     });
     processes.program(program, move |command| {
@@ -1221,7 +1193,7 @@ fn the_version_says_which_program_runs_agda() {
     );
     show_version(&mut ed);
     let full = format!(
-        "*Agda Version*\nAgda version 2.9.0\nRun by ragda ({}): Ragda version 0.1.0\n",
+        "Agda version 2.9.0\nRun by ragda ({}): Ragda version 0.1.0\n",
         found_at("ragda")
     );
     wait_until(&mut ed, "the version", 10, |ed| info_text(ed) == full);
@@ -1247,10 +1219,7 @@ fn a_version_not_answered_yet_names_the_program_only() {
         edom_core::FakeRun::prints("Ragda version 0.1.0\n").held(),
     );
     show_version(&mut ed);
-    let shown = format!(
-        "*Agda Version*\nAgda version 2.9.0\nRun by ragda ({})\n",
-        found_at("ragda")
-    );
+    let shown = format!("Agda version 2.9.0\nRun by ragda ({})\n", found_at("ragda"));
     wait_until(&mut ed, "the version", 10, |ed| info_text(ed) == shown);
     assert!(ed.view().agda_running());
     processes.release();
@@ -1264,13 +1233,13 @@ fn plain_agdas_version_is_as_agda_says_it() {
         version_editor("agda", edom_core::FakeRun::prints("Agda version 2.9.0\n"));
     show_version(&mut ed);
     wait_until(&mut ed, "the version", 10, |ed| {
-        info_text(ed).starts_with("*Agda Version*")
+        info_text(ed).starts_with("Agda version")
     });
     for _ in 0..20 {
         ed.poll_background();
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(info_text(&ed), "*Agda Version*\nAgda version 2.9.0\n");
+    assert_eq!(info_text(&ed), "Agda version 2.9.0\n");
     assert!(processes.spawned().iter().all(|c| c.args != ["--version"]));
 }
 
@@ -1333,4 +1302,17 @@ fn the_goals_and_the_goal_at_point_are_registry_functions() {
         call(&mut ed, "edom-agda-goals", vec![]),
         Err("This buffer does not visit an Agda file".to_owned())
     );
+}
+
+/// The fake Agda's editor with `/proj/Tiny.agda` loaded and its three goals numbered, the
+/// lines sent to Agda, and the buffer: for the tests of the editing side
+/// (`tests/editing.rs`), which follow this file's fake Agda whatever its protocol.
+pub(crate) fn loaded_tiny() -> (Editor, Arc<Mutex<Vec<String>>>, edom_core::BufferId) {
+    let Fixture { mut ed, sent } = fixture();
+    let buffer = ed.open_file("/proj/Tiny.agda").unwrap();
+    keys(&mut ed, "C-c C-l");
+    wait_until(&mut ed, "the load", 10, |ed| {
+        idle(ed) && ed.view().agda_goals(buffer).len() == 3
+    });
+    (ed, sent, buffer)
 }

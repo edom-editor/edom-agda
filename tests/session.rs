@@ -1,7 +1,7 @@
 //! The Agda session settled (spec/packages/agda R40 to R48): what ends it, what a restart
 //! keeps, and replies about goals the owner has since edited. The first Agda started
 //! answers as each test scripts it; every later one replays the recorded session
-//! (`fixtures/agda-session.jsonl`), whose first reply is a load's.
+//! (`fixtures/agda/tiny.*`), whose first reply is a load's.
 
 use edom_api::host::Host;
 use std::path::Path;
@@ -33,16 +33,11 @@ three : ℕ
 three = ?
 ";
 
-const SESSION: &str = include_str!("fixtures/agda-session.jsonl");
+use crate::transcript::{answer, transcript, PROMPT};
 
 /// The replies to each command of the recorded session, each with Agda's prompt after it.
 fn replies() -> Vec<String> {
-    SESSION
-        .split("JSON> ")
-        .skip(1)
-        .filter(|block| !block.is_empty())
-        .map(|block| format!("{block}JSON> "))
-        .collect()
+    transcript("agda", "tiny").replies
 }
 
 /// The recorded session's reply to its load.
@@ -80,6 +75,7 @@ fn fixture(first: Script) -> Fixture {
         .expect("the agda package enables");
     let fs = Arc::new(MemFs::new());
     fs.add_file("/proj/Tiny.agda", TINY);
+    transcript("agda", "tiny").add_files(&fs);
     ed.set_file_system(fs);
     let processes = Arc::new(MemProcesses::new());
     let starts = Arc::new(AtomicUsize::new(0));
@@ -95,7 +91,7 @@ fn fixture(first: Script) -> Fixture {
                 ..FakePipeReply::default()
             })
         };
-        piped.start = b"JSON> ".to_vec();
+        piped.start = PROMPT.as_bytes().to_vec();
         piped
     });
     ed.set_process_runner(processes);
@@ -173,7 +169,7 @@ fn an_abort_drops_a_pending_goto() {
     let loads = Arc::new(AtomicUsize::new(0));
     let first: Script = Arc::new(move |input: &str| {
         if input.contains("Cmd_abort") {
-            says("{\"kind\":\"DoneAborting\"}\nJSON> ")
+            says(&answer(&["(agda2-abort-done)"]))
         } else if input.contains("Cmd_load") && loads.fetch_add(1, Ordering::SeqCst) > 0 {
             load_reply()
         } else {
@@ -248,11 +244,10 @@ fn a_reply_about_a_goal_no_longer_intact_is_dropped() {
         if input.contains("Cmd_load") {
             load_reply()
         } else if input.contains("Cmd_solveAll") {
-            says(concat!(
-                r#"{"kind":"SolveAll","solutions":[{"interactionPoint":0,"#,
-                r#""expression":"zero"}]}"#,
-                "\nJSON> "
-            ))
+            says(&answer(&[
+                r#"((last . 2) . (agda2-solveAll-action '(0 "zero")))"#,
+                "((last . 1) . (agda2-goals-action '(0 1 2)))",
+            ]))
         } else {
             FakePipeReply::default()
         }
@@ -324,9 +319,9 @@ fn opened_with(
                 .lock()
                 .unwrap()
                 .push(String::from_utf8_lossy(input).into_owned());
-            says("JSON> ")
+            says(PROMPT)
         });
-        piped.start = b"JSON> ".to_vec();
+        piped.start = PROMPT.as_bytes().to_vec();
         piped
     });
     ed.set_process_runner(processes);

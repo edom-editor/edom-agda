@@ -6,12 +6,16 @@
 mod agda;
 mod core_editor;
 mod core_use_package;
+mod editing;
 mod facade;
 mod faces;
+mod features;
 mod fit;
 mod goto;
 mod program_setting;
+mod replay;
 mod session;
+mod transcript;
 mod workspaces;
 
 /// The packages these tests run with: this one and those it needs (decision 0182).

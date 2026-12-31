@@ -13,8 +13,6 @@ autotests = false
 # The package API, not the core (decision 0039; packages/api/tests/facade.rs).
 edom-api = { git = "https://github.com/edom-editor/edom", branch = "main" }
 edom-protocol = { git = "https://github.com/edom-editor/edom", branch = "main" }
-# Agda's --interaction-json replies. Already in the build through the core.
-serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 # The core's own packages, to make an editor with this one (decision 0182).

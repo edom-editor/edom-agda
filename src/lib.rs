@@ -1,18 +1,21 @@
 //! Agda's front end, the package `agda` (decision 0039, AGDA-0015; it was
-//! `core/src/agda/`): what agda2-mode does, over `agda --interaction-json`.
+//! `core/src/agda/`): what agda2-mode does, over `agda --interaction`, the protocol
+//! agda2-mode speaks (AGDA-0025).
 //!
 //! - **Buffers.** A buffer that visits an Agda file (`.agda`, `.lagda`, `.lagda.md`, ...) gets
 //!   the `agda` layer (agda2-mode's `C-c` keys, in every evil state as in agda2-mode, and
 //!   `M-.`), the `agda/normal` layer (`g d`, the owner's evil binding) and the Agda input
 //!   method, which this package defines ([`input`], decision 0152) over the core's TeX. The
 //!   core leaves `C-c` free for Lisp in every other buffer.
-//! - **The process.** One `agda --interaction-json` (the setting `agda-program-name`,
+//! - **The process.** One `agda --interaction` (the setting `agda-program-name`,
 //!   agda2-mode's `agda2-program-name`, names the program), started through the choke point
 //!   ([`Ed::start_process_to`], principal `Core("edom-agda")`) by the first command that
-//!   needs it. Its output is split into lines and parsed (serde_json) on a thread of its own
-//!   (`protocol.rs`); [`Ed::poll_background`] applies the replies. One command runs at a
-//!   time, as in agda2-mode; Agda's prompt says when it is done. Another program than
-//!   `agda` is asked its `--version` once, on a thread, for `*Agda Version*` (spec R62).
+//!   needs it. Its output is split into lines and read as Lisp data, never evaluated, on a
+//!   thread of its own (`protocol.rs`), which also takes in the highlighting files Agda
+//!   names; [`Ed::poll_background`] applies the replies. One command runs at a time, as in
+//!   agda2-mode; Agda's prompt says when it is done, and the replies Agda tagged to run
+//!   after it run then, in its order. Another program than `agda` is asked its `--version`
+//!   once, on a thread, for `*Agda Version*` (spec R62).
 //! - **Goals** are found in the text after a load, as agda2-mode finds them (`goals.rs`), and
 //!   become ranges that move with edits (the core's ranges, owner `agda-goal`), drawn with a
 //!   background and their number after them. A `?` becomes `{!!}`.
@@ -25,7 +28,9 @@
 //!   it imports are read on a thread and scanned for what they declare (`scan.rs`,
 //!   `library.rs`), which colours the names the file uses with the same faces and answers
 //!   `g d` until Agda's highlighting is there, and again after the text changed from it.
-//! - **The information window**: the `*Agda information*` buffer, shown in a window 80
+//! - **The information window**: the `*Agda information*` buffer, Agda's text as Agda sent
+//!   it, drawn with Agda's annotations, under the title Agda gives in its mode line (as
+//!   agda2-mode's), shown in a window 80
 //!   columns wide to the right of the file's window (the owner's `display-buffer-alist`
 //!   entry), reused while it shows. It belongs to the workspace of the file Agda last
 //!   checked, and moves (closing its window behind it) when a file in another workspace
@@ -34,6 +39,7 @@
 //!
 //! See docs/design/decisions/agda.md.
 
+mod editing;
 pub mod faces;
 mod functions;
 mod goals;
@@ -43,6 +49,16 @@ mod protocol;
 mod scan;
 mod syntactic;
 
+// Beyond the protocol: the information buffer drawn, the menus, compiling, the
+// highlighting level, Agda's status and progress, and the goals panel (AGDA-0040 on).
+mod compile;
+mod features;
+mod info;
+mod menus;
+mod panel;
+mod progress;
+mod sections;
+
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -50,6 +66,7 @@ use std::time::Duration;
 
 use edom_protocol::{BufferId, Effect, TxnSource, Value, WireError};
 
+pub use compile::{AGDA_BACKENDS, AGDA_BACKEND_SETTING, AGDA_PAYLOAD_SETTING};
 use edom_api::evil::EVIL_STATE_PRECEDENCE;
 use edom_api::here;
 use edom_api::job::{Job, JobCtx};
@@ -63,8 +80,13 @@ use edom_api::{
     AfterPrompt, Axis, Buffer, Direction, DisplayAction, Ed, InputMethod, ModeLineJob, NodeId,
     Prompt, WindowId,
 };
+pub use features::{is_ragda, AGDA_LEVELS, AGDA_LEVEL_SETTING, AGDA_RICH_SETTING};
 use goals::{FileKind, Hole};
-use protocol::{Given, Highlight, Line, Lines, Pn, Response};
+pub use info::{AGDA_INFO_LAYER, AGDA_INFO_OWNER, AGDA_INFO_TITLE_FACE};
+pub use menus::{AGDA_GOAL_MENU, AGDA_MENU, GOAL_ENTRIES, MAIN_ENTRIES};
+pub use panel::{AGDA_GOALS_BUFFER, AGDA_GOALS_MODE};
+pub use protocol::Annotation as AgdaAnnotation;
+use protocol::{Given, Line, Lines, Pn, Reply, Response};
 pub use syntactic::AGDA_SYNTAX_OWNER;
 use syntactic::{
     agda_highlighting_current, agda_syntactic_attach, agda_syntactic_forget,
@@ -173,7 +195,7 @@ pub struct AgdaGoal {
 /// What a session's reader thread found.
 #[derive(Debug)]
 enum Incoming {
-    Reply(Response),
+    Reply(Reply),
     Stderr(String),
     Exit(Option<i32>),
     /// A line over [`protocol::MAX_LINE`] was dropped (spec R41).
@@ -193,11 +215,10 @@ struct Running {
     highlight: bool,
     /// Load the file again when it is done (after a case split).
     reload: bool,
-    /// The module Agda last said it is checking while this command runs (`Checking M
-    /// (/path/M.agda).`), and how many it has said so of.
-    checking: Option<(String, usize)>,
     /// Where the command was run (R20, R58).
     origin: Origin,
+    /// The goal a goal command runs on: a case split rewrites its clause.
+    goal: Option<u64>,
 }
 
 /// Where a command was run: the workspace, and the window whose keys ran it if it showed
@@ -236,6 +257,8 @@ struct Session {
     run_by: Option<RunBy>,
     /// What Agda said of its version last, before the line that names the program.
     version: Option<String>,
+    /// The replies Agda tagged `((last . N) . FORM)`, waiting for its prompt, with N.
+    last: Vec<(i64, Response)>,
 }
 
 /// A program other than `agda` that runs Agda, as `*Agda Version*` names it (R62).
@@ -318,8 +341,19 @@ pub(crate) struct AgdaState {
     info: Option<BufferId>,
     /// The title of what the information buffer shows.
     info_title: String,
-    /// What the last status said.
-    checked: bool,
+    /// What the last status said (`agda2-status-action`): `Checked`, `ShowImplicit`,
+    /// `ShowIrrelevant`, those that hold.
+    status: Vec<String>,
+    /// The annotations Agda sent with the text the information buffer shows, their
+    /// offsets from the start of its text (R18).
+    info_annotations: Vec<AgdaAnnotation>,
+    /// The text Agda sent to the information buffer (of this buffer), whole: what the
+    /// buffer shows but for the sections folded (R92).
+    info_text: (Option<BufferId>, String),
+    /// `*Agda debug*`, once Agda said something there (`agda2-verbose`), and the
+    /// annotations of its text, their offsets from its start.
+    debug: Option<BufferId>,
+    debug_annotations: Vec<AgdaAnnotation>,
     /// The file of the command sent last and where it was run: what Agda says when no
     /// command is running goes there, never to the workspace on screen (R58).
     last: Option<(BufferId, Origin)>,
@@ -378,7 +412,15 @@ enum Want {
 }
 
 /// Read what the process prints until it ends, as replies, posted to the editor's thread.
-fn read_replies(events: Receiver<ProcessEvent>, ctx: &JobCtx<'_>, process: ProcessId) {
+/// A highlighting file Agda names in `tmp`, its temporary directory, is read and deleted
+/// here, off the editor's thread (R65).
+fn read_replies(
+    events: Receiver<ProcessEvent>,
+    ctx: &JobCtx<'_>,
+    process: ProcessId,
+    files: edom_api::fs::FileAccess,
+    tmp: PathBuf,
+) {
     let mut lines = Lines::default();
     for event in events {
         let mut found = Vec::new();
@@ -391,8 +433,16 @@ fn read_replies(events: Receiver<ProcessEvent>, ctx: &JobCtx<'_>, process: Proce
             } => {
                 for line in lines.push(&text) {
                     found.push(match line {
-                        Line::Prompt => Incoming::Reply(Response::Ready),
-                        Line::Json(json) => Incoming::Reply(protocol::parse(&json)),
+                        Line::Prompt => Incoming::Reply(Reply::now(Response::Ready)),
+                        Line::Text(text) => {
+                            let mut reply = protocol::parse(&text);
+                            if let Response::HighlightFile(path) = &reply.response {
+                                reply.response =
+                                    protocol::take_highlighting_file(&files, &tmp, path)
+                                        .unwrap_or(Response::Other(text));
+                            }
+                            Incoming::Reply(reply)
+                        }
                         Line::TooLong => Incoming::TooLong,
                     });
                 }
@@ -465,7 +515,7 @@ pub(crate) fn agda_program(ed: &Ed<'_>) -> String {
 
 /// The programs asked where Agda's files are (its Emacs mode, its data directory), in
 /// order: `program`, then the manifest's `agda` when `program` is another, for a program
-/// that runs `--interaction-json` but cannot answer those (a port of Agda).
+/// that runs `--interaction` but cannot answer those (a port of Agda).
 pub(crate) fn lookup_programs(program: &str) -> Vec<&str> {
     if program == "agda" {
         vec![program]
@@ -487,6 +537,16 @@ pub trait Agda {
     fn agda_progress(&self, buffer: BufferId) -> Option<String>;
     /// Whether Agda's last status said the file is type-checked.
     fn agda_checked(&self) -> bool;
+    /// What Agda's last status said (`agda2-status-action`): those of `Checked`,
+    /// `ShowImplicit` and `ShowIrrelevant` that hold.
+    fn agda_status(&self) -> &[String];
+    /// The annotations Agda sent with the text the information buffer shows, at their
+    /// places in the buffer: its aspects (`function`, `bound`, ...) and where the names in
+    /// it are defined.
+    fn agda_info_annotations(&self) -> Vec<AgdaAnnotation>;
+    /// The annotations Agda sent with its debug output (`agda2-verbose`), at their places
+    /// in `*Agda debug*`.
+    fn agda_debug_annotations(&self) -> &[AgdaAnnotation];
     /// The information buffer, once something was shown in it.
     fn agda_info_buffer(&self) -> Option<BufferId>;
     /// The title of what the information buffer shows (`*All Goals*`).
@@ -537,15 +597,23 @@ impl Agda for Ed<'_> {
         if running.buffer != buffer {
             return None;
         }
-        Some(match &running.checking {
-            Some((module, 1)) => format!("checking {module}"),
-            Some((module, count)) => format!("checking {module} ({count})"),
-            None => "agda".to_owned(),
-        })
+        Some(progress::mode_line(self).unwrap_or_else(|| "agda".to_owned()))
     }
 
     fn agda_checked(&self) -> bool {
-        agda_ref(self).checked
+        agda_ref(self).status.iter().any(|s| s == "Checked")
+    }
+
+    fn agda_debug_annotations(&self) -> &[AgdaAnnotation] {
+        &agda_ref(self).debug_annotations
+    }
+
+    fn agda_status(&self) -> &[String] {
+        &agda_ref(self).status
+    }
+
+    fn agda_info_annotations(&self) -> Vec<AgdaAnnotation> {
+        agda_ref(self).info_annotations.clone()
     }
 
     fn agda_info_buffer(&self) -> Option<BufferId> {
@@ -591,7 +659,7 @@ impl Agda for Ed<'_> {
             buffer,
             true,
             true,
-            &format!("Cmd_load {} []", protocol::quote(&file)),
+            &editing::load_command(self, &file),
         )
     }
 
@@ -649,6 +717,7 @@ impl Agda for Ed<'_> {
             return;
         };
         // As agda2-restart stops it: the goals and highlighting stay.
+        features::stopped(self);
         agda_mut(self).pending_goto = None;
         if let Some(session) = agda_mut(self).session.take() {
             self.process_forget(session.process);
@@ -660,6 +729,7 @@ impl Agda for Ed<'_> {
     }
 
     fn agda_quit(&mut self) {
+        features::stopped(self);
         agda_mut(self).pending_goto = None;
         if let Some(session) = agda_mut(self).session.take() {
             self.process_forget(session.process);
@@ -723,22 +793,18 @@ fn highlighted_site(ed: &Ed, buffer: BufferId, pos: usize) -> Option<(PathBuf, u
     })
 }
 
-/// `text` (a title line, then lines each ending in a break) with at most its last `max`
-/// lines after the title, the oldest dropped (spec R46).
+/// `text` (lines each ending in a break) with at most its last `max` lines, the oldest
+/// dropped (spec R46).
 fn keep_last_lines(text: String, max: usize) -> String {
-    let Some(title_end) = text.find('\n') else {
-        return text;
-    };
-    let body = &text[title_end + 1..];
-    let lines = body.matches('\n').count();
+    let lines = text.matches('\n').count();
     if lines <= max {
         return text;
     }
-    let cut = body
+    let cut = text
         .match_indices('\n')
         .nth(lines - max - 1)
         .map_or(0, |(i, _)| i + 1);
-    format!("{}{}", &text[..=title_end], &body[cut..])
+    text[cut..].to_owned()
 }
 
 fn goal_or_toplevel(ed: &Ed, buffer: BufferId) -> bool {
@@ -761,10 +827,24 @@ pub fn package() -> NativePackage {
                 edom_api::package::Access::Read,
             ));
             m = m.power(edom_api::package::Power::service("buffer-job"));
+            // The highlighting files Agda writes in its temporary directory, which the
+            // front end reads and deletes as agda2-mode does (R65).
+            m = m.power(edom_api::package::Power::file(
+                &agda_temp_dir().display().to_string(),
+                edom_api::package::Access::Write,
+            ));
             // Named edom-agda since decision 0182; the old name works for one version.
             m.formerly = Some("agda");
-            m.provides = vec![edom_api::package::Feature::new("agda2-mode")
-                .settings(&[("agda2-program-name", "edom-agda-program-name")])];
+            m.provides = vec![
+                edom_api::package::Feature::new("agda2-mode").settings(&[
+                    ("agda2-program-name", "edom-agda-program-name"),
+                    ("agda2-program-args", editing::AGDA_ARGS_SETTING),
+                ]),
+                edom_api::package::Feature::new("agda-input").settings(&[(
+                    "agda-input-user-translations",
+                    editing::AGDA_USER_TRANSLATIONS_SETTING,
+                )]),
+            ];
             m = m.power(edom_api::package::Power::process("agda"));
             m.settings = vec![
                 SettingSpec::new(
@@ -772,7 +852,7 @@ pub fn package() -> NativePackage {
                     SettingKind::Program,
                     Value::Str("agda".to_owned()),
                     "The program Agda is run with, a name looked up on PATH or a path, as \
-                     agda2-mode's agda2-program-name; --interaction-json is added to it. Read \
+                     agda2-mode's agda2-program-name; --interaction is added to it. Read \
                      when Agda starts: after a change, agda2-restart.",
                 ),
                 SettingSpec::new(
@@ -786,9 +866,11 @@ pub fn package() -> NativePackage {
                      resized by hand keeps its size until it is shown again.",
                 ),
             ];
+            m.settings.extend(editing::settings());
             // It needs Agda installed: off until an init file asks for it
             // (`(use-package edom-agda)`, decision 0128).
             m.enabled_by_default = false;
+            features::manifest(&mut m);
             m
         },
         enable,
@@ -855,7 +937,9 @@ fn enable(ed: &mut Ed) -> Result<(), WireError> {
         "\u{220F}",
         "agda-input.el of the installed Agda (\\to →, \\bN ℕ)",
         Some(InputMethod::TEX),
-        |ed| Box::new(input::AgdaSource::new(agda_program(ed))),
+        |ed| {
+            Box::new(input::AgdaSource::new(agda_program(ed)).user(editing::user_translations(ed)))
+        },
     );
     ed.add_hook::<event::AutoMode>(file_mode)?;
     ed.add_hook::<event::FindFile>(reload_highlighting)?;
@@ -878,9 +962,11 @@ fn enable(ed: &mut Ed) -> Result<(), WireError> {
             here!(),
         )
         .parent(SPECIAL_MODE)
-        .mode_name("AgdaInfo"),
+        .mode_name("AgdaInfo")
+        .layer(info::AGDA_INFO_LAYER),
     )?;
     install(ed);
+    features::install(ed)?;
     // Buffers of Agda files opened before the package was enabled.
     let visiting: Vec<(BufferId, PathBuf)> = ed
         .buffers()
@@ -890,6 +976,7 @@ fn enable(ed: &mut Ed) -> Result<(), WireError> {
     for (buffer, path) in visiting {
         file_mode(ed, buffer, &path);
     }
+    editing::install(ed)?;
     functions::define(ed)
 }
 
@@ -1283,21 +1370,25 @@ fn install(ed: &mut Ed) {
         Command::new(
             "agda2-display-implicit-arguments",
             External,
-            "Toggle the display of hidden arguments.",
+            "Toggle the display of hidden arguments. With a prefix argument, show them if it \
+             is a positive number, else (C-u) hide them.",
             here!(),
         )
         .keys(&[(A, "C-c C-x C-h")])
-        .run(|ed, inv| agda_go(ed, inv.buffer, false, false, "ToggleImplicitArgs")),
+        .run(|ed, inv| editing::run_display_arguments(ed, inv.buffer, "Implicit", inv.prefix_arg)),
     );
     ed.define_command(
         Command::new(
             "agda2-display-irrelevant-arguments",
             External,
-            "Toggle the display of irrelevant arguments.",
+            "Toggle the display of irrelevant arguments. With a prefix argument, show them if \
+             it is a positive number, else (C-u) hide them.",
             here!(),
         )
         .keys(&[(A, "C-c C-x C-i")])
-        .run(|ed, inv| agda_go(ed, inv.buffer, false, false, "ToggleIrrelevantArgs")),
+        .run(|ed, inv| {
+            editing::run_display_arguments(ed, inv.buffer, "Irrelevant", inv.prefix_arg)
+        }),
     );
     ed.define_command(
         Command::new(
@@ -1405,32 +1496,6 @@ fn agda_ref<'e>(ed: &'e Ed<'_>) -> &'e AgdaState {
         .unwrap_or_else(|| NONE.get_or_init(AgdaState::default))
 }
 
-/// Agda printed running information: keep the module it says it checks.
-pub(crate) fn agda_note_checking(ed: &mut Ed, text: &str) {
-    let Some(running) = agda_mut(ed)
-        .session
-        .as_mut()
-        .and_then(|s| s.running.as_mut())
-    else {
-        return;
-    };
-    for line in text.lines() {
-        let Some(rest) = line.trim().strip_prefix("Checking ") else {
-            continue;
-        };
-        let module = rest
-            .split([' ', '('])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('.');
-        if module.is_empty() {
-            continue;
-        }
-        let count = running.checking.as_ref().map_or(0, |(_, n)| *n) + 1;
-        running.checking = Some((module.to_owned(), count));
-    }
-}
-
 /// Make `buffer` an Agda buffer: its keys and its input method.
 pub(crate) fn agda_attach(ed: &mut Ed, buffer: BufferId) {
     if !agda_mut(ed).buffers.insert(buffer) {
@@ -1464,15 +1529,30 @@ pub(crate) fn agda_file(ed: &Ed, buffer: BufferId) -> Result<String, WireError> 
 /// Start Agda for the file of `buffer`.
 pub(crate) fn agda_start(ed: &mut Ed, buffer: BufferId) -> Result<(), WireError> {
     let name = agda_program(ed);
-    let mut command = ProcessCommand::new(name.clone()).arg("--interaction-json");
+    // Agda writes large highlighting to a file in its temporary directory: the editor's,
+    // named so that the project's environment cannot move it where the front end does
+    // not take files from (R65).
+    let tmp = agda_temp_dir();
+    let mut command = ProcessCommand::new(name.clone())
+        .arg("--interaction")
+        .env("TMPDIR", tmp.display().to_string());
     let dir = ed
         .buffer_file(buffer)
         .and_then(Path::parent)
         .map(Path::to_path_buf);
+    // ragda's rich information, a switch of the program's and not an option of Agda's:
+    // next to `--interaction`, never in a load's arguments (R90).
+    if features::rich_messages(ed, &name) {
+        command = command.arg("--rich-messages");
+    }
+    // The owner's arguments, after Agda's own as agda2-mode's
+    // `(cons "--interaction" agda2-program-args)` (R75).
+    command.args.extend(editing::program_args(ed));
     if let Some(dir) = &dir {
         command = command.dir(dir).runs_code_from(dir);
     }
     let (sink, events) = channel();
+    let files = ed.files().clone();
     let process = ed
         .start_process_to(&command, &Principal::Core(PACKAGE), sink)
         .map_err(|error| match error.kind {
@@ -1483,7 +1563,7 @@ pub(crate) fn agda_start(ed: &mut Ed, buffer: BufferId) -> Result<(), WireError>
         })?;
     let reader = ed.spawn_job(
         Job::new("agda"),
-        move |ctx| read_replies(events, ctx, process),
+        move |ctx| read_replies(events, ctx, process, files, tmp),
         |_, ()| {},
     );
     if reader.is_err() {
@@ -1503,11 +1583,18 @@ pub(crate) fn agda_start(ed: &mut Ed, buffer: BufferId) -> Result<(), WireError>
             ..RunBy::default()
         }),
         version: None,
+        last: Vec::new(),
     });
     if name != "agda" {
         agda_learn_run_by(ed, process, name, dir);
     }
     Ok(())
+}
+
+/// The temporary directory Agda is given (`TMPDIR`), where it writes the highlighting
+/// files it names: the editor's own (R65).
+pub fn agda_temp_dir() -> PathBuf {
+    edom_api::fs::normalize(&std::env::temp_dir())
 }
 
 /// Look up where `name`, the program Agda `process` runs as, is and ask it its
@@ -1556,7 +1643,7 @@ fn agda_run_by(ed: &mut Ed, process: ProcessId, learn: impl FnOnce(&mut RunBy)) 
         return;
     };
     ed.draw_buffer(info, |leaf| {
-        leaf.replace_all(&format!("{VERSION_TITLE}\n{text}\n"));
+        leaf.replace_all(&format!("{text}\n"));
         leaf.set_point(0);
     });
 }
@@ -1623,7 +1710,7 @@ pub(crate) fn agda_send(
     if agda_ref(ed).session.is_none() {
         agda_start(ed, buffer)?;
     }
-    let line = protocol::iotcm(&file, highlight, command);
+    let line = protocol::iotcm_level(&file, features::level(ed, highlight), command);
     let state = ed.buffer(buffer).and_then(Buffer::content_state);
     agda_mut(ed).last = Some((buffer, origin));
     let session = agda_mut(ed).session.as_mut().expect("just started");
@@ -1636,8 +1723,8 @@ pub(crate) fn agda_send(
         state,
         highlight,
         reload: false,
-        checking: None,
         origin,
+        goal: None,
     });
     if let Err(error) = ed.process_send(process, line.as_bytes()) {
         agda_stopped(ed, None);
@@ -1702,6 +1789,7 @@ pub(crate) fn agda_enqueue(
 
 /// The process ended (or could not be written to): forget it, saying why.
 pub(crate) fn agda_stopped(ed: &mut Ed, code: Option<Option<i32>>) {
+    features::stopped(ed);
     // A `C-u g d` waits for a load that will not end now (spec R40).
     agda_mut(ed).pending_goto = None;
     let Some(session) = agda_mut(ed).session.take() else {
@@ -1734,7 +1822,8 @@ pub(crate) fn agda_stopped(ed: &mut Ed, code: Option<Option<i32>>) {
 
 /// Apply what Agda answered. Returns whether anything arrived.
 pub(crate) fn agda_poll(ed: &mut Ed) -> bool {
-    agda_syntactic_poll(ed)
+    let features = features::poll(ed);
+    agda_syntactic_poll(ed) || features
 }
 
 /// The definition site Agda's highlighting gives the name at point, when it can be
@@ -1761,82 +1850,132 @@ pub(crate) fn agda_target(ed: &Ed) -> Option<(BufferId, bool)> {
     ))
 }
 
-pub(crate) fn agda_reply(ed: &mut Ed, reply: Response) {
-    let target = agda_target(ed);
-    match reply {
-        Response::Ready => {
-            let Some(session) = &mut agda_mut(ed).session else {
-                return;
-            };
-            session.prompts += 1;
-            let done = session
-                .running
-                .as_ref()
-                .is_some_and(|r| session.prompts > r.number);
-            if done {
-                let running = session.running.take().expect("checked");
-                let goto = agda_ref(ed)
-                    .pending_goto
-                    .filter(|(buffer, _)| !running.reload && *buffer == running.buffer);
-                if let Some((buffer, at)) = goto {
-                    agda_mut(ed).pending_goto = None;
-                    // Back to where `g d` was pressed, which an error in the file moved
-                    // point away from.
-                    let len = ed.buffer(buffer).map_or(0, |b| b.len_chars());
-                    let _ = ed.set_point(buffer, at.min(len));
-                    if let Err(error) = agda_goto_definition_or_load(ed, buffer, false) {
-                        ed.set_message(error.message);
-                    }
-                }
-                if running.reload {
-                    if let Ok(file) = agda_file(ed, running.buffer) {
-                        let load = format!("Cmd_load {} []", protocol::quote(&file));
-                        if let Some(session) = &mut agda_mut(ed).session {
-                            session.queue.push_front(Queued {
-                                buffer: running.buffer,
-                                command: load,
-                                highlight: true,
-                                save: true,
-                                origin: running.origin,
-                            });
-                        }
-                    }
-                }
+/// The title of the running information (`displayRunningInfo`).
+const RUNNING_TITLE: &str = "*Type-checking*";
+
+/// A reply of Agda's: one tagged `last` waits for the prompt (agda2-mode's
+/// `agda2-last-responses`); the prompt runs them, the lowest priority first and those of
+/// one priority in the order they came (`agda2-run-last-commands`), before the command it
+/// ends is done.
+pub(crate) fn agda_reply(ed: &mut Ed, reply: Reply) {
+    let Reply { last, response } = reply;
+    match (last, response) {
+        (_, Response::Ready) => agda_prompt(ed),
+        (Some(priority), response) => match &mut agda_mut(ed).session {
+            Some(session) => session.last.push((priority, response)),
+            None => agda_apply(ed, response),
+        },
+        (None, response) => agda_apply(ed, response),
+    }
+}
+
+/// Agda printed its prompt: run what waited for it, and end the command it ends.
+fn agda_prompt(ed: &mut Ed) {
+    let Some(session) = &mut agda_mut(ed).session else {
+        return;
+    };
+    session.prompts += 1;
+    let mut last = std::mem::take(&mut session.last);
+    // Stable: those of one priority keep their order.
+    last.sort_by_key(|(priority, _)| *priority);
+    for (_, response) in last {
+        agda_apply(ed, response);
+    }
+    let Some(session) = &mut agda_mut(ed).session else {
+        return;
+    };
+    let done = session
+        .running
+        .as_ref()
+        .is_some_and(|r| session.prompts > r.number);
+    if !done {
+        return;
+    }
+    let running = session.running.take().expect("checked");
+    features::command_done(ed, running.buffer, running.number);
+    let goto = agda_ref(ed)
+        .pending_goto
+        .filter(|(buffer, _)| !running.reload && *buffer == running.buffer);
+    if let Some((buffer, at)) = goto {
+        agda_mut(ed).pending_goto = None;
+        // Back to where `g d` was pressed, which an error in the file moved point away
+        // from.
+        let len = ed.buffer(buffer).map_or(0, |b| b.len_chars());
+        let _ = ed.set_point(buffer, at.min(len));
+        if let Err(error) = agda_goto_definition_or_load(ed, buffer, false) {
+            ed.set_message(error.message);
+        }
+    }
+    if running.reload {
+        if let Ok(file) = agda_file(ed, running.buffer) {
+            let load = editing::load_command(ed, &file);
+            if let Some(session) = &mut agda_mut(ed).session {
+                session.queue.push_front(Queued {
+                    buffer: running.buffer,
+                    command: load,
+                    highlight: true,
+                    save: true,
+                    origin: running.origin,
+                });
             }
         }
-        Response::Highlighting { items } => {
+    }
+}
+
+/// Do what a response asks, as the agda2-mode function it names does.
+fn agda_apply(ed: &mut Ed, response: Response) {
+    // The goals panel's own refresh, Agda's status for the mode line (R83, R86).
+    if features::saw(ed, &response) {
+        return;
+    }
+    let target = agda_target(ed);
+    match response {
+        Response::Ready => agda_prompt(ed),
+        Response::Highlight { items, .. } => {
             if let Some((buffer, true)) = target {
                 agda_highlight(ed, buffer, &items);
             }
         }
-        Response::ClearHighlighting => {
-            if let Some((buffer, true)) = target {
+        Response::ClearHighlighting { token_based } => {
+            // Agda clears only all of it (`Resp_ClearHighlighting NotOnlyTokenBased`);
+            // token-based highlighting is not kept apart (R8).
+            if let (Some((buffer, true)), false) = (target, token_based) {
                 ed.clear_ranges(buffer, AGDA_HIGHLIGHT_OWNER);
                 agda_syntactic_unhighlighted(ed, buffer);
             }
         }
-        Response::Status { checked, .. } => agda_mut(ed).checked = checked,
-        Response::RunningInfo(text) => {
-            agda_note_checking(ed, &text);
-            agda_info(ed, "*Type-checking*", &text, true)
-        }
-        Response::ClearRunningInfo => agda_info(ed, "*Type-checking*", "", false),
-        Response::Info { title, text, .. } if title == VERSION_TITLE => {
-            // Which program runs Agda, when it is not `agda` (R62).
-            let text = match agda_mut(ed).session.as_mut() {
-                Some(session) => {
-                    session.version = Some(text.clone());
-                    match &session.run_by {
-                        Some(run_by) => format!("{text}\n{}", run_by.line()),
-                        None => text,
+        Response::Status(status) => agda_mut(ed).status = status,
+        Response::Info {
+            title,
+            text,
+            append,
+            annotations,
+            copy,
+        } => {
+            if copy {
+                ed.kill_new(text.clone());
+            }
+            if append && title == RUNNING_TITLE {
+                progress::checking(ed, &text);
+            }
+            if title == VERSION_TITLE && !append {
+                // Which program runs Agda, when it is not `agda` (R62).
+                let text = match agda_mut(ed).session.as_mut() {
+                    Some(session) => {
+                        session.version = Some(text.clone());
+                        match &session.run_by {
+                            Some(run_by) => format!("{text}\n{}", run_by.line()),
+                            None => text,
+                        }
                     }
-                }
-                None => text,
-            };
-            agda_info(ed, &title, &text, false)
+                    None => text,
+                };
+                return agda_info(ed, &title, &text, append, annotations);
+            }
+            agda_info(ed, &title, &text, append, annotations);
         }
-        Response::Info { title, text, .. } => agda_info(ed, &title, &text, false),
-        Response::InteractionPoints(ids) => {
+        Response::Verbose { text, annotations } => agda_verbose(ed, &text, annotations),
+        Response::Goals(ids) => {
             // After a case split the goals are numbered by the load that follows.
             let reloading = agda_ref(ed)
                 .session
@@ -1858,11 +1997,15 @@ pub(crate) fn agda_reply(ed: &mut Ed, reply: Response) {
             }
         }
         Response::MakeCase {
-            goal,
             extended_lambda,
             clauses,
         } => {
-            if let Some((buffer, _)) = target {
+            let goal = agda_ref(ed)
+                .session
+                .as_ref()
+                .and_then(|s| s.running.as_ref())
+                .and_then(|r| r.goal);
+            if let (Some((buffer, _)), Some(goal)) = (target, goal) {
                 agda_make_case_action(ed, buffer, goal, extended_lambda, &clauses);
             }
         }
@@ -1871,34 +2014,51 @@ pub(crate) fn agda_reply(ed: &mut Ed, reply: Response) {
                 agda_solve_action(ed, buffer, &solutions);
             }
         }
-        Response::JumpToError { file, position } => {
+        Response::Solve { goal, text } => {
+            if let Some((buffer, _)) = target {
+                agda_solve_action(ed, buffer, &[(goal, text)]);
+            }
+        }
+        Response::Goto { file, position } => {
             if let Some(at) = ed.find_file_buffer(&file) {
                 let _ = ed.set_point(at, position.saturating_sub(1));
             }
         }
-        Response::DoneAborting => {
+        Response::AbortDone => {
             agda_mut(ed).pending_goto = None;
             if let Some(session) = &mut agda_mut(ed).session {
                 session.queue.clear();
             }
+            // agda2-mode's `agda2-abort-done`.
+            agda_info(ed, "*Aborted*", "Aborted.", true, Vec::new());
             ed.set_message("Aborted");
         }
-        Response::DoneExiting | Response::Other(_) => {}
+        Response::HighlightFile(_) | Response::ExitDone | Response::Other(_) => {}
     }
 }
 
-pub(crate) fn agda_highlight(ed: &mut Ed, buffer: BufferId, items: &[Highlight]) {
+/// Apply highlighting Agda sent for the file of `buffer`: its positions are the buffer's,
+/// from 1 (R15).
+pub(crate) fn agda_highlight(ed: &mut Ed, buffer: BufferId, items: &[AgdaAnnotation]) {
     let Some(len) = ed.buffer(buffer).map(Buffer::len_chars) else {
         return;
     };
     let colours = items.iter().any(|item| {
-        item.atoms
+        item.aspects
             .iter()
             .any(|atom| TEXT_ASPECTS.contains(&atom.as_str()))
     });
     agda_syntactic_highlighted(ed, buffer, colours);
     for item in items {
-        if item.end <= item.start || item.start >= len {
+        let (start, end) = (item.start.saturating_sub(1), item.end.saturating_sub(1));
+        if end <= start || start >= len {
+            continue;
+        }
+        let end = end.min(len);
+        // No aspects: what was drawn there goes, as agda2-mode's `annotation-annotate`
+        // removes it (Agda's interactive highlighting ends a `typechecks` so, R85).
+        if item.aspects.is_empty() {
+            info::remove_between(ed, buffer, AGDA_HIGHLIGHT_OWNER, start, end);
             continue;
         }
         let site = item.site.as_ref().map_or_else(Value::nil, |(file, pos)| {
@@ -1909,25 +2069,25 @@ pub(crate) fn agda_highlight(ed: &mut Ed, buffer: BufferId, items: &[Highlight])
         });
         let text = TEXT_ASPECTS
             .iter()
-            .find(|a| item.atoms.iter().any(|atom| atom == *a));
+            .find(|a| item.aspects.iter().any(|atom| atom == *a));
         let face = text.map(|a| format!("agda-{a}"));
         if face.is_some() || !site.is_nil() {
             let _ = ed.add_range(
                 buffer,
-                item.start,
-                item.end,
+                start,
+                end,
                 AGDA_HIGHLIGHT_OWNER,
                 face.as_deref(),
                 site,
             );
         }
         for aspect in BACKGROUND_ASPECTS {
-            if item.atoms.iter().any(|atom| atom == aspect) {
+            if item.aspects.iter().any(|atom| atom == aspect) {
                 let face = format!("agda-{aspect}");
                 let _ = ed.add_range(
                     buffer,
-                    item.start,
-                    item.end,
+                    start,
+                    end,
                     AGDA_HIGHLIGHT_OWNER,
                     Some(&face),
                     Value::nil(),
@@ -2022,12 +2182,12 @@ pub(crate) fn agda_give_action(ed: &mut Ed, buffer: BufferId, id: u64, given: &G
                 rec.insert(start + 2, &text)?;
                 end = start + 2 + text.chars().count() + 2;
             }
-            Given::Keep(true) => {
+            Given::Paren => {
                 rec.insert(end - 2, ")")?;
                 rec.insert(start + 2, "(")?;
                 end += 2;
             }
-            Given::Keep(false) => {}
+            Given::NoParen => {}
         }
         rec.delete(end - 2, end)?;
         rec.delete(start, start + 2)
@@ -2215,38 +2375,137 @@ pub(crate) fn agda_info_place(ed: &Ed, asked: bool) -> (Option<WindowId>, NodeId
     (base, origin.workspace)
 }
 
-/// Show `text` under `title` in the information buffer, after what it shows if
-/// `append`, and show the buffer.
-pub(crate) fn agda_info(ed: &mut Ed, title: &str, text: &str, append: bool) {
+/// Show `text` under `title` in the information buffer, as agda2-mode's
+/// `agda2-info-action` does: the text replaced, or `text` added after it if `append`, a
+/// line break after a text that is not empty, and the title in the buffer's mode line in
+/// both cases. `annotations` are Agda's for `text`, kept with it and drawn (R18, R80).
+/// Then show the buffer.
+pub(crate) fn agda_info(
+    ed: &mut Ed,
+    title: &str,
+    text: &str,
+    append: bool,
+    annotations: Vec<AgdaAnnotation>,
+) {
     let (base, workspace) = agda_info_place(ed, false);
     let buffer = agda_info_buffer_in(ed, workspace);
-    let drawn = ed.draw_buffer(buffer, |leaf| {
-        let content = if append {
-            let mut old = leaf.text();
-            if !text.is_empty() {
-                old.push_str(text);
-                old.push('\n');
-            }
-            keep_last_lines(old, MAX_RUNNING_LINES)
-        } else if text.is_empty() {
-            format!("{title}\n")
-        } else {
-            format!("{title}\n{text}\n")
-        };
-        leaf.replace_all(&content);
-        let point = if append { leaf.len_chars() } else { 0 };
-        leaf.set_point(point);
-    });
-    if drawn.is_none() {
+    let Some(leaf) = ed.buffer(buffer) else {
         return;
+    };
+    // What the buffer held, whole: the text Agda sent it, folded sections and all.
+    let before = match &agda_ref(ed).info_text {
+        (Some(b), text) if *b == buffer => text.clone(),
+        _ => leaf.text(),
+    };
+    let mut body_before = 0;
+    let mut dropped = 0;
+    let content = if append {
+        let mut body = before;
+        body_before = body.chars().count();
+        if !text.is_empty() {
+            body.push_str(text);
+            body.push('\n');
+        }
+        let all = body.chars().count();
+        let kept = keep_last_lines(body, MAX_RUNNING_LINES);
+        dropped = all - kept.chars().count();
+        kept
+    } else if text.is_empty() {
+        String::new()
+    } else {
+        format!("{text}\n")
+    };
+    let agda = agda_mut(ed);
+    agda.info_title = title.to_owned();
+    let added = annotations.into_iter().map(|a| AgdaAnnotation {
+        start: a.start + body_before,
+        end: a.end + body_before,
+        ..a
+    });
+    if append {
+        agda.info_annotations.extend(added);
+        drop_before(&mut agda.info_annotations, dropped);
+    } else {
+        agda.info_annotations = added.collect();
     }
-    if !append {
-        agda_mut(ed).info_title = title.to_owned();
-    }
+    agda.info_text = (Some(buffer), content.clone());
+    let annotations = agda.info_annotations.clone();
+    let point = if append {
+        sections::Point::End
+    } else {
+        sections::Point::Start
+    };
+    sections::write(
+        ed,
+        buffer,
+        sections::Place::Info,
+        &content,
+        &annotations,
+        point,
+    );
     if let Some(base) = base {
         agda_show_info(ed, buffer, base);
     }
     agda_fit_info(ed, buffer, workspace);
+}
+
+/// The annotations of a text whose first `dropped` characters went, at their new places.
+fn drop_before(annotations: &mut Vec<AgdaAnnotation>, dropped: usize) {
+    if dropped == 0 {
+        return;
+    }
+    annotations.retain(|a| a.start >= dropped);
+    for a in annotations {
+        a.start -= dropped;
+        a.end -= dropped;
+    }
+}
+
+/// The name of the buffer of Agda's debug output (`agda2-verbose`).
+pub const AGDA_DEBUG_BUFFER: &str = "*Agda debug*";
+
+/// Add `text` and a line break to `*Agda debug*`, as agda2-mode's `agda2-verbose` does
+/// (nothing for an empty text), keeping its last [`MAX_RUNNING_LINES`] lines. The buffer
+/// is not shown.
+fn agda_verbose(ed: &mut Ed, text: &str, annotations: Vec<AgdaAnnotation>) {
+    if text.is_empty() {
+        return;
+    }
+    let buffer = match agda_ref(ed).debug.filter(|b| ed.buffer(*b).is_some()) {
+        Some(buffer) => buffer,
+        None => {
+            let buffer = ed.create_buffer(AGDA_DEBUG_BUFFER);
+            let _ = ed.set_buffer_read_only(buffer, true);
+            let agda = agda_mut(ed);
+            agda.debug = Some(buffer);
+            agda.debug_annotations.clear();
+            buffer
+        }
+    };
+    let mut before = 0;
+    let mut dropped = 0;
+    ed.draw_buffer(buffer, |leaf| {
+        let mut all = leaf.text();
+        before = all.chars().count();
+        all.push_str(text);
+        all.push('\n');
+        let length = all.chars().count();
+        let kept = keep_last_lines(all, MAX_RUNNING_LINES);
+        dropped = length - kept.chars().count();
+        leaf.replace_all(&kept);
+        leaf.set_point(leaf.len_chars());
+    });
+    let agda = agda_mut(ed);
+    agda.debug_annotations
+        .extend(annotations.into_iter().map(|a| AgdaAnnotation {
+            start: a.start + before,
+            end: a.end + before,
+            ..a
+        }));
+    drop_before(&mut agda.debug_annotations, dropped);
+    // As agda2-mode's `agda2-verbose` loads them into its text (R80).
+    let annotations = agda_ref(ed).debug_annotations.clone();
+    info::draw(ed, buffer, &annotations);
 }
 
 /// Show the information buffer beside `base`, unless its workspace shows it already.
@@ -2368,7 +2627,16 @@ pub(crate) fn agda_send_goal(
         protocol::range(&file, range),
         protocol::quote(input)
     );
-    agda_go(ed, buffer, save, range.is_some(), &line)
+    agda_go(ed, buffer, save, range.is_some(), &line)?;
+    // A case split's clauses replace this goal's (agda2-mode: the line at point).
+    if let Some(running) = agda_mut(ed)
+        .session
+        .as_mut()
+        .and_then(|s| s.running.as_mut())
+    {
+        running.goal = Some(goal.id);
+    }
+    Ok(())
 }
 
 /// Run `command` with what the minibuffer reads after `prompt` (quoted) as its last
@@ -2450,20 +2718,16 @@ mod tests {
     // spec: packages/agda#R46
     #[test]
     fn running_information_keeps_its_last_lines() {
-        let text = "*Type-checking*\na\nb\nc\nd\n".to_owned();
+        let text = "a\nb\nc\nd\n".to_owned();
         assert_eq!(keep_last_lines(text.clone(), 4), text);
-        assert_eq!(keep_last_lines(text.clone(), 2), "*Type-checking*\nc\nd\n");
-        assert_eq!(keep_last_lines(text, 0), "*Type-checking*\n");
-        let many: String = std::iter::once("*Type-checking*\n".to_owned())
-            .chain((0..MAX_RUNNING_LINES + 5).map(|i| format!("Checking M{i}\n")))
+        assert_eq!(keep_last_lines(text.clone(), 2), "c\nd\n");
+        assert_eq!(keep_last_lines(text, 0), "");
+        let many: String = (0..MAX_RUNNING_LINES + 5)
+            .map(|i| format!("Checking M{i}\n"))
             .collect();
         let kept = keep_last_lines(many, MAX_RUNNING_LINES);
-        assert_eq!(kept.lines().count(), MAX_RUNNING_LINES + 1);
-        assert!(
-            kept.starts_with("*Type-checking*\nChecking M5\n"),
-            "{}",
-            &kept[..40]
-        );
+        assert_eq!(kept.lines().count(), MAX_RUNNING_LINES);
+        assert!(kept.starts_with("Checking M5\n"), "{}", &kept[..40]);
         assert!(kept.ends_with(&format!("Checking M{}\n", MAX_RUNNING_LINES + 4)));
     }
 

@@ -14,9 +14,10 @@ use edom_protocol::Value;
 
 use edom_agda::{Agda, AGDA_INFO_BUFFER};
 
+use crate::transcript::PROMPT;
 use crate::workspaces::{fake, idle, keys, layout, places, says, to, wait_until, Script};
 
-const STATUS: &str = r#"{"kind":"Status","status":{"checked":false,"showImplicitArguments":false,"showIrrelevantArguments":false}}"#;
+const STATUS: &str = r#"(agda2-status-action "")"#;
 
 /// What the fake Agda answers to the next load.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -45,27 +46,21 @@ fn answer(what: Answer) -> String {
                 Answer::Wide => (1, wide.as_str()),
                 _ => (30, "ℕ"),
             };
-            let goals: Vec<String> = (0..count)
-                .map(|id| {
-                    format!(
-                        r#"{{"constraintObj":{{"id":{id},"range":[]}},"kind":"OfType","type":"{ty}"}}"#
-                    )
-                })
-                .collect();
+            let goals: Vec<String> = (0..count).map(|id| format!("?{id} : {ty}")).collect();
             format!(
-                r#"{{"info":{{"errors":[],"invisibleGoals":[],"kind":"AllGoalsWarnings","visibleGoals":[{}],"warnings":[]}},"kind":"DisplayInfo"}}"#,
-                goals.join(",")
+                r#"(agda2-info-action "*All Goals*" "{}" nil)"#,
+                goals.join("\\n")
             )
         }
-        Answer::Done => r#"{"info":{"errors":[],"invisibleGoals":[],"kind":"AllGoalsWarnings","visibleGoals":[],"warnings":[]},"kind":"DisplayInfo"}"#.to_owned(),
+        Answer::Done => r#"(agda2-info-action "*All Done*" "" nil)"#.to_owned(),
         Answer::Error => concat!(
-            r#"{"info":{"error":{"message":"/proj/Tiny.agda:8.9-14: error: [UnequalTerms]\n"#,
+            r#"(agda2-info-action "*Error*" "/proj/Tiny.agda:8.9-14: error: [UnequalTerms]\n"#,
             r#"ℕ !=< ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ\n"#,
-            r#"when checking that the expression m has type ℕ"},"kind":"Error","warnings":[]},"kind":"DisplayInfo"}"#
+            r#"when checking that the expression m has type ℕ" nil)"#
         )
         .to_owned(),
     };
-    format!("{STATUS}\n{info}\nJSON> ")
+    format!("{STATUS}\n{info}\n{PROMPT}")
 }
 
 /// The title of the information after a load answered `what`.
@@ -83,7 +78,7 @@ fn agda(next: Arc<Mutex<Answer>>) -> Script {
         if input.contains("Cmd_load") {
             says(&answer(*next.lock().unwrap()))
         } else {
-            says("JSON> ")
+            says(PROMPT)
         }
     })
 }
@@ -217,8 +212,12 @@ fn an_information_window_below_the_file_fits_its_lines() {
 
     fit.load(Answer::Goals);
     assert_eq!(fit.info_window(), below, "no new window");
-    assert_eq!(fit.text_lines(), 6);
-    assert_eq!(fit.lines(below), 6, "the title and five goals");
+    assert_eq!(fit.text_lines(), 5);
+    assert_eq!(
+        fit.lines(below),
+        5,
+        "five goals (the title is in the mode line)"
+    );
 
     fit.load(Answer::Done);
     assert_eq!(fit.lines(below), 2, "the least");

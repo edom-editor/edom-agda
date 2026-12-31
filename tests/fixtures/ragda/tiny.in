@@ -1,0 +1,8 @@
+IOTCM "/proj/Tiny.agda" NonInteractive Indirect (Cmd_load "/proj/Tiny.agda" [])
+IOTCM "/proj/Tiny.agda" None Indirect (Cmd_goal_type_context Simplified 0 noRange "")
+IOTCM "/proj/Tiny.agda" NonInteractive Indirect (Cmd_make_case 0 (intervalsToRange (Just (mkAbsolute "/proj/Tiny.agda")) [Interval () (Pn () 92 8 11) (Pn () 94 8 13)]) " m")
+IOTCM "/proj/Tiny.agda" NonInteractive Indirect (Cmd_load "/proj/Tiny.agda" [])
+IOTCM "/proj/Tiny.agda" NonInteractive Indirect (Cmd_give WithoutForce 2 (intervalsToRange (Just (mkAbsolute "/proj/Tiny.agda")) [Interval () (Pn () 167 14 10) (Pn () 168 14 11)]) "x")
+IOTCM "/proj/Tiny.agda" NonInteractive Indirect (Cmd_refine_or_intro False 3 (intervalsToRange (Just (mkAbsolute "/proj/Tiny.agda")) [Interval () (Pn () 188 17 11) (Pn () 191 17 14)]) "suc")
+IOTCM "/proj/Tiny.agda" NonInteractive Indirect (Cmd_infer_toplevel Simplified "suc zero")
+IOTCM "/proj/Tiny.agda" NonInteractive Indirect (Cmd_compute_toplevel DefaultCompute "id (suc zero)")
