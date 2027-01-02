@@ -30,6 +30,7 @@ use edom_api::{BufferId, Ed, FilePlace, LinePos, WireError};
 
 use crate::goals::{self, FileKind};
 use crate::library::{Cache, Candidate, Scope};
+use crate::locals;
 use crate::scan::{self, DeclKind, Token};
 use crate::{agda_error, agda_mut, agda_ref, AGDA_GOAL_FACE};
 
@@ -83,7 +84,7 @@ fn agda_nothing_found(
         .syntactic
         .known
         .get(&buffer)
-        .is_some_and(|k| k.goto_only);
+        .is_some_and(|k| k.lamd);
     if !lamd || principal.is_guarded() || ed.command(LAMD_GOTO).is_none() {
         return Err(error);
     }
@@ -145,7 +146,7 @@ pub(crate) fn lamd_keys_back(ed: &mut Ed) {
 /// The LambekD buffers, whose keys go with the package.
 pub(crate) fn lamd_buffers(ed: &Ed) -> Vec<BufferId> {
     let known = &agda_ref(ed).syntactic.known;
-    let lamd = known.iter().filter(|(_, k)| k.goto_only);
+    let lamd = known.iter().filter(|(_, k)| k.lamd);
     lamd.map(|(buffer, _)| *buffer).collect()
 }
 
@@ -225,9 +226,9 @@ struct Known {
     latest: Arc<AtomicU64>,
     /// Agda's highlighting colours it (its syntactic colours are gone).
     agda: bool,
-    /// Scanned for `agda2-goto-definition-syntactic` only, never coloured: a buffer of
-    /// LambekD (spec R94).
-    goto_only: bool,
+    /// A buffer of LambekD, scanned for its colours and `agda2-goto-definition-syntactic`
+    /// only (spec R94).
+    lamd: bool,
     /// Point and content where nothing was found and the keys went out of the way.
     yielded: Option<(usize, Option<usize>)>,
     /// The content Agda's highlighting was made for.
@@ -290,12 +291,71 @@ fn lookup_first(scope: &Scope, words: &[String], at: usize) -> (String, Vec<Cand
     (words.first().cloned().unwrap_or_default(), Vec::new())
 }
 
+/// What LambekD has beside Agda's syntax, for [`colours`].
+struct LamdColours<'a> {
+    /// The binders of each variable, in the order of the text.
+    binders: HashMap<&'a str, Vec<&'a locals::Local>>,
+    kinds: &'a crate::library::Kinds,
+}
+
+impl<'a> LamdColours<'a> {
+    fn new(scope: &'a Scope, kinds: &'a crate::library::Kinds) -> LamdColours<'a> {
+        let mut binders: HashMap<&str, Vec<&locals::Local>> = HashMap::new();
+        for local in &scope.locals {
+            binders.entry(&local.name).or_default().push(local);
+        }
+        LamdColours { binders, kinds }
+    }
+
+    /// The face of `t`, after the token `before`, if it is a connective, a word of LambekD's or
+    /// one Agda's grammar leaves plain, or a variable.
+    fn face(&self, t: &Token, before: Option<&str>) -> Option<&'static str> {
+        let word = t.text.as_str();
+        if before == Some("module") && scan::is_name(word) {
+            return Some("agda-module");
+        }
+        if word.chars().all(|c| c.is_ascii_digit()) {
+            return Some("agda-number");
+        }
+        match word {
+            "⊗" | "⊸" | "⟜" | "⊕" | "&" | "⇒" | "¬" | "↑" | "⊕[" | "&[" | "]" | "∶" => {
+                return Some("agda-symbol")
+            }
+            "*" | "+" if !self.kinds.is_own(word) => return Some("agda-symbol"),
+            "＂" => return Some("agda-string"),
+            "L" | "ε" | "⊤" | "⊥" if !self.kinds.is_own(word) => return Some("agda-datatype"),
+            "alphabet" if t.col == 0 => return Some("agda-keyword"),
+            "using" | "hiding" | "renaming" | "public" | "variable" => return Some("agda-keyword"),
+            _ => {}
+        }
+        let built_in =
+            matches!(word, "σ" | "inl" | "inr" | "nil" | "cons") && !self.kinds.is_own(word);
+        if built_in {
+            return Some("agda-inductiveconstructor");
+        }
+        let constructor = self.kinds.of(word, t.start) == Some(DeclKind::Constructor);
+        let bound = self.binders.get(word).is_some_and(|binders| {
+            binders
+                .iter()
+                .any(|l| l.start <= t.start && t.start < l.until)
+        });
+        (bound && !constructor).then_some("agda-bound")
+    }
+}
+
 /// The colours of the file lexed into `tokens`, whose scope is `scope` and whose holes
-/// are `holes`.
-fn colours(tokens: &[Token], scope: &Scope, holes: Vec<goals::Hole>) -> Vec<Colour> {
+/// are `holes`; `lamd`: a file of LambekD, with the colours of its own syntax (spec R99).
+fn colours(tokens: &[Token], scope: &Scope, holes: Vec<goals::Hole>, lamd: bool) -> Vec<Colour> {
     let own = &scope.own;
     let kinds = scope.kinds();
-    let sites: HashMap<usize, DeclKind> = own.decls.iter().map(|d| (d.start, d.kind)).collect();
+    let sites: HashMap<usize, DeclKind> = own
+        .decls
+        .iter()
+        .map(|d| match d.kind {
+            DeclKind::Function if lamd && d.is_type => (d.start, DeclKind::Datatype),
+            kind => (d.start, kind),
+        })
+        .collect();
     let modules: HashMap<usize, usize> = own.imports.iter().map(|i| (i.start, i.end)).collect();
     // Binders: the names before a `:` in brackets (`{A : Set}`, `(x y : A)`).
     let mut bound = vec![false; tokens.len()];
@@ -323,7 +383,20 @@ fn colours(tokens: &[Token], scope: &Scope, holes: Vec<goals::Hole>) -> Vec<Colo
         .collect();
     let mut qualified: HashMap<String, Option<DeclKind>> = HashMap::new();
     let mut out = Vec::new();
+    let of_lamd = lamd.then(|| LamdColours::new(scope, &kinds));
     for (i, t) in tokens.iter().enumerate() {
+        if let Some(of_lamd) = &of_lamd {
+            if t.punct {
+                continue;
+            }
+            if !sites.contains_key(&t.start) {
+                let before = i.checked_sub(1).map(|i| tokens[i].text.as_str());
+                if let Some(face) = of_lamd.face(t, before) {
+                    out.push((t.start, t.end, face));
+                    continue;
+                }
+            }
+        }
         if t.punct || bound[i] {
             continue;
         }
@@ -426,9 +499,12 @@ fn run(job: Job, cache: &Cache, fs: &edom_api::fs::FileAccess) -> Done {
     let kind = FileKind::of(&name);
     let chars = scan::code_only(&job.text, kind);
     let tokens = scan::lex(&chars);
+    let lamd = crate::library::is_lamd_file(&job.path);
     let own = Arc::new(scan::scan_tokens(&chars, &tokens));
     let cancel = job.goto.as_ref().map(|g| g.reporter.token().clone());
-    let scope = Arc::new(Scope::build(cache, fs, &job.path, own, cancel.as_ref()));
+    let mut scope = Scope::build(cache, fs, &job.path, own, cancel.as_ref());
+    scope.locals = locals::locals(&chars, &tokens);
+    let scope = Arc::new(scope);
     if let Some(ask) = job.goto {
         let (word, found) = lookup_first(&scope, &ask.words, ask.point);
         ask.reporter.done();
@@ -439,9 +515,15 @@ fn run(job: Job, cache: &Cache, fs: &edom_api::fs::FileAccess) -> Done {
             found,
         };
     }
-    let colours = job
-        .colour
-        .then(|| colours(&tokens, &scope, goals::holes(&job.text, kind)));
+    let colours = job.colour.then(|| {
+        let holes = goals::holes(&job.text, kind);
+        let mut out = colours(&tokens, &scope, holes, lamd);
+        if lamd {
+            let letters = scan::letters(&chars, &tokens);
+            out.extend(letters.into_iter().map(|(s, e)| (s, e, "agda-string")));
+        }
+        out
+    });
     Done::Scanned {
         buffer: job.buffer,
         state: job.state,
@@ -467,7 +549,7 @@ pub(crate) fn agda_syntactic_attach(ed: &mut Ed, buffer: BufferId) {
 /// A buffer of a LambekD file to scan, which is no Agda buffer otherwise (spec R94).
 pub(crate) fn lamd_syntactic_attach(ed: &mut Ed, buffer: BufferId) {
     let known = &mut agda_mut(ed).syntactic.known;
-    known.entry(buffer).or_default().goto_only = true;
+    known.entry(buffer).or_default().lamd = true;
     lamd_keys(ed, buffer, true);
 }
 
@@ -642,7 +724,7 @@ fn agda_scan_start(ed: &mut Ed, buffer: BufferId, settle: bool, goto: Option<Got
     let Some(known) = syntactic.known.get(&buffer) else {
         return false;
     };
-    let colour = !known.agda && !known.goto_only;
+    let colour = !known.agda;
     let latest = known.latest.clone();
     let cache = syntactic.cache.clone();
     let fs = ed.files().clone();

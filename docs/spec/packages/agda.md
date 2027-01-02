@@ -779,13 +779,16 @@ Totals: 7 provided, 3 hard-coded, 4 out (rows; the functions of R63 and R64 besi
   buffer of neither Agda nor LambekD it fails with `This buffer does not visit a file of Agda
   or LambekD`.
 - **R94.** A buffer visiting a file whose name ends in `.lamd` MUST be scanned when it opens
-  and after edits, as an Agda buffer is (R30), for R93 only: no input method, colours, Agda
-  process or `agda2-*` state, and no keys but `M-.` and, in evil's normal state, `g d`, both
+  and after edits, as an Agda buffer is (R30), for R93 and its colours (R99) only: no input
+  method, Agda process or `agda2-*` state, and no keys but `M-.` and, in evil's normal state, `g d`, both
   `agda2-goto-definition-syntactic`, above the keys of the buffer's major and minor modes
   whenever these are turned on. A module MAY be a file ending in `.agda.lamd` or `.lamd`,
   looked for after Agda's endings under each root. For a file of LambekD the roots also hold,
   after its library's, those of the libraries in the directories beside its library's whose
-  `include` names that directory.
+  `include` names that directory; and with no library file above it, those of every library
+  in a directory beside its root (the folder its module's name starts from). A name that
+  neither the file nor its imports declare is looked for in the modules
+  `LambekD.Core.Vocabulary` and `LambekD.Core.Vocabulary.Agda`, which LambekD opens unsaid.
 - **R95.** In such a buffer, where R93 would say that nothing was found, that the scan failed
   or that the text is too big, and point is still where it was asked, the command
   `lamd-goto-definition` MUST run instead if it is defined, for whoever asked, if that is not
@@ -801,6 +804,18 @@ Totals: 7 provided, 3 hard-coded, 4 out (rows; the functions of R63 and R64 besi
   innermost first, unless the block declares the name itself; where a module within it does,
   both are offered. It is no declaration of the
   file's: nothing importing the file sees it, and it has no colour of its own.
+- **R98.** Without loading, `g d` on a variable MUST go to what binds it: a pattern of the
+  clause, `λ`, `∀`, `let`, `(x : T)`, `⊕[ x ∶ T ]` or `x ← e`, the last one written before it
+  whose clause, signature or (for `λ`) bracket it is in. A constructor in a pattern, and a
+  name that the file declares nearer, go to their declarations. Only names with a letter are
+  variables.
+- **R99.** A `.lamd` buffer MUST have the colours of R30, with no load, and beside them those
+  of its own syntax: the connectives (`⊗`, `⊸`, `⟜`, `⊕`, `&`, `⇒`, `¬`, `↑`, `⊕[ x ∶ A ]`,
+  `&[ x ∶ A ]`, and `*` and `+` unless the file declares them) as symbols; `L`, `ε`, `⊤`, `⊥`
+  and every name whose signature ends in `L`, `Grammar`, `Type` or `Set` as data types; `σ`, `inl`,
+  `inr`, `nil` and `cons` as constructors; variables (R98) as bound; `alphabet` and the words
+  of an import as keywords; letters as strings, and numbers. What LambekD has in scope unsaid
+  is coloured as what is imported. A name the file declares itself is coloured as declared.
 
 ## 5. State and persistence
 
@@ -987,10 +1002,12 @@ Tests in `tests/agda.rs` (T), `tests/faces.rs` (F), unit tests in
 | R91 | R `ragdas_rich_messages_are_drawn_by_kind_with_mismatches_and_folding_sections` (the session recorded from ragda with `--rich-messages`); U `info.rs::ragdas_rich_aspects_take_a_heading_a_goal_and_a_mismatch_face` |
 | R92 | R `ragdas_rich_messages_are_drawn_by_kind_with_mismatches_and_folding_sections`; U `sections.rs::a_folded_section_keeps_its_heading_line_and_moves_what_follows`; the panel's folds and `No section here` unchecked |
 | R93 | G `a_lamd_name_is_found_in_the_files`, `a_lamd_name_not_found_runs_the_lamd_command` |
-| R94 | G `a_lamd_name_is_found_in_the_files`, `the_keys_in_a_lamd_buffer_are_two`; the libraries beside unchecked |
+| R94 | G `a_lamd_name_is_found_in_the_files`, `the_keys_in_a_lamd_buffer_are_two`, `a_lamd_files_libraries_may_be_beside_its_folder`; the libraries beside its library's unchecked |
 | R95 | G `a_lamd_name_not_found_runs_the_lamd_command`, `the_same_key_again_runs_lamds_own_command_of_lisp`; a failed scan and a text too big unchecked |
 | R96 | unchecked |
 | R97 | `src/scan.rs::tests::the_parameters_of_modules_and_types_are_in_scope_in_them`, G `a_modules_parameter_is_found_without_loading`, `a_parameter_of_the_files_module_is_found_without_loading` |
+| R98 | `src/locals.rs::tests::a_variable_is_bound_by_the_nearest_binder_around_it`, G `a_lamd_files_libraries_may_be_beside_its_folder` |
+| R99 | G `a_lamd_file_is_coloured_by_kind`; the unsaid names unchecked |
 | P1 | unchecked |
 | P2 | unchecked |
 | P3 | unchecked |

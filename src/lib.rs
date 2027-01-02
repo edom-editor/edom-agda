@@ -45,6 +45,7 @@ mod functions;
 mod goals;
 pub mod input;
 mod library;
+mod locals;
 mod protocol;
 mod scan;
 mod syntactic;

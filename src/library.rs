@@ -19,6 +19,7 @@ use edom_api::fs::{FileAccess, FsErrorKind};
 use edom_api::progress::CancelToken;
 
 use crate::goals::FileKind;
+use crate::locals;
 use crate::scan::{self, Decl, DeclKind, Directives, FileIndex, Import};
 
 /// The endings of Agda's source files, in the order Agda looks for them, then LambekD's: a
@@ -202,6 +203,24 @@ fn libs_beside(cache: &Cache, fs: &FileAccess, lib: &Path) -> Vec<PathBuf> {
                     .any(|include| edom_api::fs::normalize(&dir.join(include)) == own)
             })
         })
+        .collect()
+}
+
+/// The libraries in the directories next to `root`, where a project keeps its files of
+/// LambekD with no library file above them: its Agda libraries are then beside that folder,
+/// and their modules are what the LambekD files import (R94).
+fn libs_next_to(cache: &Cache, fs: &FileAccess, root: &Path) -> Vec<PathBuf> {
+    let Some(above) = root.parent() else {
+        return Vec::new();
+    };
+    let Listing::Names(names) = cache.listing(fs, above) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = names.iter().map(|n| above.join(n)).collect();
+    dirs.sort();
+    dirs.iter()
+        .filter(|dir| *dir != root)
+        .filter_map(|dir| lib_in(cache, fs, dir))
         .collect()
 }
 
@@ -507,7 +526,12 @@ impl Cache {
         let dir = file.parent().unwrap_or(Path::new("/")).to_owned();
         let lamd = is_lamd_file(file);
         let mut out: Vec<PathBuf> = own_root(file, module).into_iter().collect();
-        let key = (dir, lamd);
+        // A LambekD file's libraries are found from its root, which may be beside them.
+        let from = match out.first() {
+            Some(root) if lamd => root.clone(),
+            _ => dir.clone(),
+        };
+        let key = (from, lamd);
         let cached = lock(self)
             .roots
             .get(&key)
@@ -522,6 +546,10 @@ impl Cache {
                         roots.extend(self.library_roots(fs, &beside));
                     }
                 }
+            } else if lamd {
+                for beside in libs_next_to(self, fs, &key.0) {
+                    roots.extend(self.library_roots(fs, &beside));
+                }
             }
             lock(self)
                 .roots
@@ -534,7 +562,7 @@ impl Cache {
             }
         }
         if out.is_empty() {
-            out.push(key.0);
+            out.push(dir);
         }
         out
     }
@@ -831,19 +859,67 @@ fn candidate(decl: &Decl, path: &Path) -> Candidate {
     }
 }
 
+/// What every file of LambekD has in scope unsaid: the modules its compiler opens in the
+/// module of Agda it prints for the file. Looked in last (R94).
+const LAMD_VOCABULARY: [&str; 2] = ["LambekD.Core.Vocabulary", "LambekD.Core.Vocabulary.Agda"];
+
 /// What one file sees: its own declarations and those of what it imports.
 #[derive(Debug, Clone)]
 pub(crate) struct Scope {
     pub(crate) path: PathBuf,
     pub(crate) own: Arc<FileIndex>,
     pub(crate) sources: Vec<Source>,
+    /// The variables its terms and types bind (R98).
+    pub(crate) locals: Vec<locals::Local>,
+    /// What is in scope unsaid, for a name nothing else gives ([`LAMD_VOCABULARY`]).
+    unsaid: Option<Box<Scope>>,
 }
 
 impl Scope {
     /// The scope of the file at `path` whose text was scanned into `own`: its imports
-    /// found and scanned, and the public re-exports of those it opens, one level down.
+    /// found and scanned, and the public re-exports of those it opens, one level down; for
+    /// a file of LambekD with the vocabulary no file imports.
     /// Stops early (with what it has) when `cancel` is cancelled.
     pub(crate) fn build(
+        cache: &Cache,
+        fs: &FileAccess,
+        path: &Path,
+        own: Arc<FileIndex>,
+        cancel: Option<&CancelToken>,
+    ) -> Scope {
+        let unsaid = is_lamd_file(path).then(|| {
+            let vocabulary = FileIndex {
+                module: own.module.clone(),
+                imports: LAMD_VOCABULARY
+                    .iter()
+                    .map(|module| Import {
+                        module: (*module).to_owned(),
+                        alias: None,
+                        import: true,
+                        open: true,
+                        directives: Directives::default(),
+                        start: 0,
+                        end: 0,
+                    })
+                    .collect(),
+                ..FileIndex::default()
+            };
+            Box::new(Scope::of_imports(
+                cache,
+                fs,
+                path,
+                Arc::new(vocabulary),
+                cancel,
+            ))
+        });
+        Scope {
+            unsaid,
+            ..Scope::of_imports(cache, fs, path, own, cancel)
+        }
+    }
+
+    /// [`Scope::build`] without what is in scope unsaid.
+    fn of_imports(
         cache: &Cache,
         fs: &FileAccess,
         path: &Path,
@@ -920,6 +996,8 @@ impl Scope {
             path: path.to_owned(),
             own,
             sources,
+            locals: Vec::new(),
+            unsaid: None,
         }
     }
 
@@ -972,6 +1050,32 @@ impl Scope {
         };
         let mut seen = HashSet::new();
         out.retain(|c| seen.insert((c.path.clone(), c.line, c.col16)));
+        let unsaid = || match &self.unsaid {
+            Some(unsaid) => unsaid.lookup(written, None),
+            None => Vec::new(),
+        };
+        // A variable of the clause or signature, unless the name is a constructor in the
+        // pattern, or the file declares it nearer (a `where` block's).
+        let binder = at.and_then(|at| locals::binder(&self.locals, written, at));
+        if let Some(binder) = binder {
+            let constructor = |c: &Candidate| c.kind == Some(DeclKind::Constructor);
+            let nearer = |c: &Candidate| c.path == self.path && c.start > binder.start;
+            let taken = out.iter().any(|c| constructor(c) || nearer(c))
+                || (out.is_empty() && unsaid().iter().any(|c| c.name == written));
+            if !taken {
+                return vec![Candidate {
+                    name: written.to_owned(),
+                    kind: None,
+                    path: self.path.clone(),
+                    start: binder.start,
+                    line: binder.line,
+                    col16: binder.col16,
+                }];
+            }
+        }
+        if out.is_empty() {
+            return unsaid();
+        }
         out
     }
 
@@ -1163,7 +1267,20 @@ impl Scope {
     /// What every name the file sees is, for colouring its uses: by the name it is seen
     /// under, and by the parts of mixfix names (weaker: a name of that spelling wins).
     pub(crate) fn kinds(&self) -> Kinds {
+        self.kinds_in(self.unsaid.is_some())
+    }
+
+    /// [`Scope::kinds`]; `lamd`: as a file of LambekD has them, where a grammar is a type,
+    /// however it is defined.
+    fn kinds_in(&self, lamd: bool) -> Kinds {
         let mut kinds = Kinds::default();
+        let kind_of = |decl: &scan::Decl| {
+            if lamd && decl.is_type && decl.kind == DeclKind::Function {
+                DeclKind::Datatype
+            } else {
+                decl.kind
+            }
+        };
         let mut add = |name: &str, kind: DeclKind, own: bool| {
             let table = if own {
                 &mut kinds.own
@@ -1181,14 +1298,14 @@ impl Scope {
                     .locals
                     .entry(decl.name.clone())
                     .or_default()
-                    .push((within, decl.kind)),
-                None => add(&decl.name, decl.kind, true),
+                    .push((within, kind_of(decl))),
+                None => add(&decl.name, kind_of(decl), true),
             }
         }
         for source in self.sources.iter().filter(|s| s.import.open) {
             for decl in source.exported() {
                 for seen_as in source.visible(&decl.name) {
-                    add(&seen_as, decl.kind, false);
+                    add(&seen_as, kind_of(decl), false);
                 }
             }
         }
@@ -1197,6 +1314,16 @@ impl Scope {
                 kinds.modules.insert(alias.clone());
             } else if source.import.import {
                 kinds.modules.insert(source.module.clone());
+            }
+        }
+        // What a file of LambekD has in scope unsaid, where it says nothing of the name.
+        if let Some(unsaid) = &self.unsaid {
+            let unsaid = unsaid.kinds_in(true);
+            for (name, kind) in unsaid.names {
+                kinds.names.entry(name).or_insert(kind);
+            }
+            for (part, kind) in unsaid.parts {
+                kinds.parts.entry(part).or_insert(kind);
             }
         }
         kinds
@@ -1231,6 +1358,11 @@ impl Kinds {
             .or_else(|| self.own.get(name).copied())
             .or_else(|| self.names.get(name).copied())
             .or_else(|| self.parts.get(name).copied())
+    }
+
+    /// Whether the file itself declares `name`.
+    pub(crate) fn is_own(&self, name: &str) -> bool {
+        self.own.contains_key(name) || self.locals.contains_key(name)
     }
 
     /// Whether `name` is the name an imported module is written by.

@@ -293,15 +293,16 @@ fn several_definitions_are_offered_in_a_list() {
 // spec: packages/agda#R27
 #[test]
 fn a_name_not_found_says_how_to_find_it() {
-    let (mut ed, _) = project();
-    let main = open(&mut ed, "/proj/src/Main.agda");
-    // A bound variable: Agda would know it, a scan does not.
-    let at = char_at(MAIN, "n + n", 0, 0);
+    const LOST: &str = "module Lost where\n\nhere = nowhere\n";
+    let (mut ed, fs) = project();
+    fs.add_file("/proj/src/Lost.agda", LOST);
+    let main = open(&mut ed, "/proj/src/Lost.agda");
+    let at = char_at(LOST, "nowhere", 0, 0);
     ed.set_point(main, at).unwrap();
     keys(&mut ed, "M-.");
     let said = ed.message().unwrap_or_default().to_owned();
     assert!(
-        said.contains("No definition of n found without loading"),
+        said.contains("No definition of nowhere found without loading"),
         "{said}"
     );
     assert!(said.contains("C-c C-l"), "{said}");
@@ -560,12 +561,124 @@ fn lamd() -> (Editor, edom_core::BufferId) {
     (ed, terms)
 }
 
+// spec: packages/agda#R94
+#[test]
+fn a_lamd_files_libraries_may_be_beside_its_folder() {
+    const TEXT: &str = "open import Lib.Nat using (ℕ)
+module Words.Main where
+
+open import Words.Base using (size)
+
+twice : ℕ → ℕ
+twice n = size n
+";
+    const BASE: &str = "module Words.Base where
+
+open import Lib.Nat
+
+size : ℕ → ℕ
+size n = n
+";
+    let (mut ed, fs) = project();
+    // No library file above the LambekD files.
+    fs.add_file("/work/lamd/Words/Main.lamd", TEXT);
+    fs.add_file("/work/library/Words/Base.agda", BASE);
+    fs.add_file(
+        "/work/library/words.agda-lib",
+        "name: words\ninclude: .\ndepend: nat\n",
+    );
+    let main = open(&mut ed, "/work/lamd/Words/Main.lamd");
+    for (needle, offset, wanted) in [
+        ("size n", 0, ("/work/library/Words/Base.agda", 4, 0)),
+        ("Words.Base", 6, ("/work/library/Words/Base.agda", 0, 0)),
+        ("ℕ → ℕ", 0, ("/libs/nat/Lib/Nat.agda", 2, 5)),
+        // The variable, not something of its name elsewhere.
+        ("size n", 5, ("/work/lamd/Words/Main.lamd", 6, 6)),
+    ] {
+        ed.switch_to_buffer(main).unwrap();
+        ed.set_point(main, char_at(TEXT, needle, 0, offset))
+            .unwrap();
+        ed.run_command("agda2-goto-definition-syntactic", None);
+        let (file, line, col) = place(&ed);
+        assert_eq!((file.as_str(), line, col), wanted, "{:?}", ed.message());
+    }
+}
+
+// spec: packages/agda#R94, packages/agda#R99
+#[test]
+fn a_lamd_file_is_coloured_by_kind() {
+    const TEXT: &str = "module Words where
+
+open import Lib.Nat using (ℕ ; suc)
+
+alphabet Letters
+
+Item Row : L
+Item = 'a' ⊗ Row
+Row = ⊕[ n ∶ ℕ ] ＂ n ＂
+
+data Tree : L where
+  leaf : ↑ ('a' ⊸ Tree)
+  node : ↑ (Tree ⊗ Tree ⊸ Tree)
+
+swap : ↑ (Tree ⊸ Tree)
+swap (leaf v) = leaf v
+swap (node (l , r)) = node (swap r , swap l)
+
+pick : ↑ (Item * ⊸ ε ⊕ Item)
+pick nil = inl ()
+-- it's the first 'b'
+pick (cons (i , is)) = inr i
+";
+    let (mut ed, fs) = project();
+    fs.add_file("/proj/src/Words.lamd", TEXT);
+    let words = open(&mut ed, "/proj/src/Words.lamd");
+    wait_until(&mut ed, "the scan", |ed| ed.view().agda_scanned(words));
+    for (needle, offset, wanted) in [
+        ("alphabet Letters", 0, Some("agda-keyword")),
+        ("using", 0, Some("agda-keyword")),
+        ("ℕ ;", 0, Some("agda-datatype")),
+        ("L\nItem", 0, Some("agda-datatype")),
+        // A grammar is a type where it is declared, defined and used.
+        ("Item Row", 0, Some("agda-datatype")),
+        ("Row :", 0, Some("agda-datatype")),
+        ("Item =", 0, Some("agda-datatype")),
+        ("Row\nRow", 0, Some("agda-datatype")),
+        ("'a' ⊗ Row", 1, Some("agda-string")),
+        ("⊗ Row", 0, Some("agda-symbol")),
+        ("⊕[", 0, Some("agda-symbol")),
+        ("∶", 0, Some("agda-symbol")),
+        ("＂ n", 0, Some("agda-string")),
+        ("＂ n", 2, Some("agda-bound")),
+        ("↑ (Tree ⊸", 0, Some("agda-symbol")),
+        ("⊸ Tree)\nswap", 0, Some("agda-symbol")),
+        ("swap :", 0, Some("agda-function")),
+        ("swap (leaf", 0, Some("agda-function")),
+        ("leaf v) =", 0, Some("agda-inductiveconstructor")),
+        ("leaf v) =", 5, Some("agda-bound")),
+        ("r , swap l", 0, Some("agda-bound")),
+        ("* ⊸", 0, Some("agda-symbol")),
+        ("ε", 0, Some("agda-datatype")),
+        ("nil", 0, Some("agda-inductiveconstructor")),
+        ("inl", 0, Some("agda-inductiveconstructor")),
+        // A letter in a comment is the comment's.
+        ("'b'", 1, None),
+        ("inr i", 4, Some("agda-bound")),
+    ] {
+        let at = char_at(TEXT, needle, 0, offset);
+        assert_eq!(
+            face_at(&ed, words, at).as_deref(),
+            wanted,
+            "{needle:?}+{offset}"
+        );
+    }
+}
+
 // spec: packages/agda#R93, packages/agda#R94
 #[test]
 fn a_lamd_name_is_found_in_the_files() {
     let (mut ed, terms) = lamd();
     assert!(!ed.view().is_agda_buffer(terms));
-    assert!(ed.ranges(terms).is_empty());
     ed.set_point(terms, char_at(TERMS, "name _", 0, 0)).unwrap();
     ed.run_command("agda2-goto-definition-syntactic", None);
     assert_eq!(

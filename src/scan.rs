@@ -345,6 +345,8 @@ pub(crate) struct Decl {
     /// For a definition of a `where` block: the characters it is in scope in (the
     /// clause the block belongs to, and the block).
     pub(crate) within: Option<(usize, usize)>,
+    /// Its signature ends in a universe ([`mark_types`]): a function of this sort is a type.
+    pub(crate) is_type: bool,
     /// The `where` block it is in, while scanning.
     local: Option<usize>,
 }
@@ -475,6 +477,71 @@ pub(crate) fn scan(text: &str, kind: FileKind) -> FileIndex {
     scan_tokens(&chars, &tokens)
 }
 
+/// The character literals of `chars` (`'a'`, `'\n'`), which [`lex`] leaves out of `tokens`:
+/// where each starts and ends.
+pub(crate) fn letters(chars: &[char], tokens: &[Token]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let starts = tokens.iter().map(|t| t.start).chain([chars.len()]);
+    let ends = [0].into_iter().chain(tokens.iter().map(|t| t.end));
+    for (mut i, end) in ends.zip(starts) {
+        // Between two tokens there are blanks, comments, strings, holes and these.
+        while i < end {
+            let two = (chars[i], chars.get(i + 1).copied().unwrap_or(' '));
+            i = match two {
+                ('-', '-') => (i..end).find(|j| chars[*j] == '\n').unwrap_or(end),
+                // What is in a pragma, a comment or a hole is not looked at.
+                ('{' | '"', _) => end,
+                ('\'', _) => {
+                    let from = if two.1 == '\\' { i + 3 } else { i + 2 };
+                    match (from..end).find(|j| chars[*j] == '\'') {
+                        Some(close) => {
+                            out.push((i, close + 1));
+                            close + 1
+                        }
+                        None => end,
+                    }
+                }
+                _ => i + 1,
+            };
+        }
+    }
+    out
+}
+
+/// Mark the declarations whose signature ends in `L`, `Type` or `Set` (at some level), or in
+/// `Grammar`, as Agda's side of LambekD says `L`: what they name is a grammar or a type, and a file of LambekD has it in a type's colour.
+fn mark_types(decls: &mut [Decl], tokens: &[Token]) {
+    let sort = |t: &Token| {
+        let word = t.text.trim_end_matches(['₀', '₁', '₂']);
+        matches!(word, "L" | "Grammar" | "Type" | "Set")
+    };
+    for decl in decls {
+        let Ok(at) = tokens.binary_search_by_key(&decl.start, |t| t.start) else {
+            continue;
+        };
+        let line = tokens[at].line;
+        let first = (0..=at)
+            .rev()
+            .take_while(|i| tokens[*i].line == line)
+            .last();
+        let col = first.map_or(0, |i| tokens[i].col);
+        // The signature: its line, and those to the right of where it starts.
+        let len = tokens[at..]
+            .iter()
+            .take_while(|t| t.line == line || t.col > col)
+            .count();
+        let signature = &tokens[at..at + len];
+        let typed = signature.iter().any(|t| t.text == ":");
+        decl.is_type = typed
+            && match signature {
+                [.., before, last] => {
+                    sort(last) || (sort(before) && !matches!(before.text.as_str(), "L" | "Grammar"))
+                }
+                _ => false,
+            };
+    }
+}
+
 /// [`scan`] of text already lexed.
 pub(crate) fn scan_tokens(chars: &[char], tokens: &[Token]) -> FileIndex {
     let mut index = FileIndex::default();
@@ -545,6 +612,7 @@ pub(crate) fn scan_tokens(chars: &[char], tokens: &[Token]) -> FileIndex {
     for decl in &mut index.decls {
         decl.within = decl.local.map(|l| locals[l]);
     }
+    mark_types(&mut index.decls, tokens);
     index.params = params(chars, &line_starts, tokens, index.module.as_deref());
     index
 }
@@ -615,6 +683,7 @@ fn params(chars: &[char], line_starts: &[usize], tokens: &[Token], own: Option<&
                         private: true,
                         alias_of: None,
                         within: Some((head.start, ends)),
+                        is_type: false,
                         local: None,
                     });
                 }
@@ -664,6 +733,7 @@ fn scan_line(
                 private,
                 alias_of: None,
                 within: None,
+                is_type: false,
                 local,
             });
         };

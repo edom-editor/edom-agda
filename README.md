@@ -56,7 +56,7 @@ It needs [Agda](https://github.com/agda/agda) on `PATH`, or named by
   goal, `M-x agda2-menu`).
 - Go to definition, also before a load: the file and what it imports are scanned for the
   name, the parameters of modules, data types and records too, without running Agda. `M-,`
-  goes back. The same scan serves LambekD's `.lamd` files, for
+  goes back. The same scan serves and colours LambekD's `.lamd` files, for
   [edom-lamd](https://github.com/edom-editor/edom-lamd).
 - The `Agda` input method (`\to` gives →, `\bN` gives ℕ), read from the installed Agda's
   `agda-input.el` over the TeX method. It is on in insert state in Agda buffers.
