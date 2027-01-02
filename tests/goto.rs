@@ -534,3 +534,233 @@ fn agdas_own_library_falls_back_to_agda_when_the_owners_program_cannot_say() {
         .collect();
     assert_eq!(programs, ["ragda", "agda"]);
 }
+
+const TOKENS: &str = "module Lex.Tokens where
+
+open import Lib.Nat
+
+data Token : L where
+  name : ↑ ([ isLetter ] ⊸ Token)
+";
+
+const TERMS: &str = "module Lex.Terms where
+
+open import Lex.Tokens
+
+isName : Token → ℕ
+isName (name _) = missing
+";
+
+/// The project with two files of LambekD, one importing the other, and `Terms` open.
+fn lamd() -> (Editor, edom_core::BufferId) {
+    let (mut ed, fs) = project();
+    fs.add_file("/proj/src/Lex/Tokens.agda.lamd", TOKENS);
+    fs.add_file("/proj/src/Lex/Terms.agda.lamd", TERMS);
+    let terms = open(&mut ed, "/proj/src/Lex/Terms.agda.lamd");
+    (ed, terms)
+}
+
+// spec: packages/agda#R93, packages/agda#R94
+#[test]
+fn a_lamd_name_is_found_in_the_files() {
+    let (mut ed, terms) = lamd();
+    assert!(!ed.view().is_agda_buffer(terms));
+    assert!(ed.ranges(terms).is_empty());
+    ed.set_point(terms, char_at(TERMS, "name _", 0, 0)).unwrap();
+    ed.run_command("agda2-goto-definition-syntactic", None);
+    assert_eq!(
+        place(&ed),
+        (
+            "/proj/src/Lex/Tokens.agda.lamd".into(),
+            line_of(TOKENS, "name : "),
+            2
+        ),
+        "{:?}",
+        ed.message()
+    );
+    assert!(!ed.view().agda_running());
+}
+
+// spec: packages/agda#R93, packages/agda#R95
+#[test]
+fn a_lamd_name_not_found_runs_the_lamd_command() {
+    let (mut ed, terms) = lamd();
+    let at = char_at(TERMS, "missing", 0, 0);
+    ed.set_point(terms, at).unwrap();
+    let outcome = ed.run_command("agda2-goto-definition-syntactic", None);
+    assert!(matches!(outcome, edom_core::KeyOutcome::Failed { .. }));
+    let said = ed.message().unwrap_or_default().to_owned();
+    assert!(
+        said.contains("No definition of missing found in the file and what it imports"),
+        "{said}"
+    );
+    // A stand-in for the LambekD package's command.
+    ed.define_command(
+        edom_core::Command::new(
+            "lamd-goto-definition",
+            edom_core::Effect::External,
+            "Ask.",
+            edom_core::here!(),
+        )
+        .run(|ed, _| {
+            ed.set_message("asked");
+            Ok(())
+        }),
+    );
+    ed.run_command("agda2-goto-definition-syntactic", None);
+    assert_eq!(ed.message(), Some("asked"));
+    // And when the scan ends later: asked right after an edit.
+    let end = ed.buffer(terms).unwrap().len_chars();
+    ed.set_point(terms, end).unwrap();
+    ed.handle_key(KeyChord::char('x'));
+    ed.set_point(terms, at).unwrap();
+    ed.set_message("");
+    ed.run_command("agda2-goto-definition-syntactic", None);
+    wait_until(&mut ed, "the command", |ed| ed.message() == Some("asked"));
+    assert_eq!(ed.buffer(terms).unwrap().point(), at);
+}
+
+/// What `key` runs in the current buffer.
+fn runs(ed: &Editor, key: &str) -> Option<String> {
+    let key: edom_core::KeySeq = key.parse().unwrap();
+    ed.describe_key(&key).map(|d| d.command)
+}
+
+/// A mode of the LambekD package's, with its own `M-.` and `g d`, turned on in `buffer`.
+fn lamd_mode(ed: &mut Editor, buffer: edom_core::BufferId) {
+    ed.define_major_mode(
+        edom_core::MajorMode::new("lamd-mode", "LambekD.", edom_core::here!())
+            .parent("prog-mode")
+            .layer("lamd"),
+    )
+    .unwrap();
+    ed.define_layer("lamd/normal", edom_core::major_mode::MODE_STATE_PRECEDENCE);
+    ed.bind_key_str("lamd", "M-.", "lamd-goto-definition")
+        .unwrap();
+    ed.bind_key_str("lamd/normal", "g d", "lamd-goto-definition")
+        .unwrap();
+    ed.set_major_mode(buffer, "lamd-mode").unwrap();
+    ed.set_layer_enabled_in("lamd/normal", buffer, true)
+        .unwrap();
+}
+
+/// LambekD's command as the package defines it, in Lisp.
+fn lisp_goto(ed: &mut Editor) {
+    let mut spec = ed.command("forward-char").unwrap().clone();
+    spec.name = "lamd-goto-definition".into();
+    spec.effect = edom_core::Effect::External;
+    ed.define_lisp_command(spec, "edom-lamd".into());
+}
+
+// spec: packages/agda#R94
+#[test]
+fn the_keys_in_a_lamd_buffer_are_two() {
+    let (mut ed, terms) = lamd();
+    ed.set_evil(true);
+    lisp_goto(&mut ed);
+    // The mode is turned on after the file is opened.
+    lamd_mode(&mut ed, terms);
+    const GOTO: Option<&str> = Some("agda2-goto-definition-syntactic");
+    assert_eq!(runs(&ed, "M-.").as_deref(), GOTO);
+    assert_eq!(runs(&ed, "g d").as_deref(), GOTO);
+    assert_eq!(runs(&ed, "C-c C-l"), None);
+    ed.set_point(terms, char_at(TERMS, "name _", 0, 0)).unwrap();
+    keys(&mut ed, "g d");
+    assert_eq!(place(&ed).0, "/proj/src/Lex/Tokens.agda.lamd");
+}
+
+// spec: packages/agda#R95
+#[test]
+fn the_same_key_again_runs_lamds_own_command_of_lisp() {
+    let (mut ed, terms) = lamd();
+    ed.set_evil(true);
+    lisp_goto(&mut ed);
+    lamd_mode(&mut ed, terms);
+    ed.set_point(terms, char_at(TERMS, "missing", 0, 0))
+        .unwrap();
+    // Scanned already, the key goes on with LambekD's command by itself.
+    wait_until(&mut ed, "the scan", |ed| ed.view().agda_scanned(terms));
+    match keys(&mut ed, "g d") {
+        edom_core::KeyOutcome::Remote(run) => assert_eq!(run.command, "lamd-goto-definition"),
+        other => panic!("{other:?}"),
+    }
+    // Asked before the scan of the text as it is, the answer comes after the key.
+    keys(&mut ed, "G o ESC");
+    ed.set_point(terms, char_at(TERMS, "missing", 0, 0))
+        .unwrap();
+    keys(&mut ed, "g d");
+    wait_until(&mut ed, "the answer", |ed| {
+        ed.message()
+            .is_some_and(|m| m.ends_with("the same key again asks LambekD"))
+    });
+    match keys(&mut ed, "g d") {
+        edom_core::KeyOutcome::Remote(run) => assert_eq!(run.command, "lamd-goto-definition"),
+        other => panic!("{other:?}"),
+    }
+    // Point elsewhere: this package's again.
+    keys(&mut ed, "h");
+    assert_eq!(
+        runs(&ed, "g d").as_deref(),
+        Some("agda2-goto-definition-syntactic")
+    );
+}
+
+// spec: packages/agda#R27
+#[test]
+fn a_module_imported_under_another_name_is_found_by_its_own() {
+    let (mut ed, fs) = project();
+    fs.add_file(
+        "/proj/src/Renamed.agda",
+        "module Renamed where\n\nimport Lib.Nat as N\n",
+    );
+    let b = ed.open_file("/proj/src/Renamed.agda").unwrap();
+    wait_until(&mut ed, "the scan", |ed| ed.view().agda_scanned(b));
+    let text = ed.buffer(b).unwrap().text();
+    ed.set_point(b, char_at(&text, "Nat", 0, 0)).unwrap();
+    keys(&mut ed, "M-.");
+    let to = ed.current_buffer();
+    let file = ed.buffer_file(to).unwrap();
+    assert!(file.ends_with("Lib/Nat.agda"), "{}", file.display());
+}
+
+// spec: packages/agda#R97
+#[test]
+fn a_parameter_of_the_files_module_is_found_without_loading() {
+    let (mut ed, fs) = project();
+    let text = "open import Lib.Nat\n\nmodule Base {A : Set}\n  (B : Set) (Ax : A)\n  \
+                (step : B) where\n\nStep : B\nStep = ⟦ step ⟧₁\n";
+    fs.add_file("/proj/src/Base.agda", text);
+    let b = ed.open_file("/proj/src/Base.agda").unwrap();
+    wait_until(&mut ed, "the scan", |ed| ed.view().agda_scanned(b));
+    let chars = |part: &str| text[..text.find(part).unwrap()].chars().count();
+    ed.set_point(b, chars("step ⟧₁")).unwrap();
+    keys(&mut ed, "M-.");
+    assert_eq!(ed.buffer(b).unwrap().point(), chars("step : B"));
+}
+
+// spec: packages/agda#R97
+#[test]
+fn a_modules_parameter_is_found_without_loading() {
+    let (mut ed, fs) = project();
+    let text = "module Params (A : Set)\n  (step : A) where\n\nStep = step\n\n\
+                module In (step : A) where\n  there = step\n\nmodule Own (A : Set) where\n  \
+                step : Set\n  step = A\n  again = step\n";
+    fs.add_file("/proj/src/Params.agda", text);
+    let b = ed.open_file("/proj/src/Params.agda").unwrap();
+    wait_until(&mut ed, "the scan", |ed| ed.view().agda_scanned(b));
+    let chars = |part: &str| text[..text.find(part).unwrap()].chars().count();
+    for (from, to) in [
+        ("step\n\nmodule Own", "step : A) where\n  there"),
+        ("A\n  again", "A : Set) where\n  step :"),
+    ] {
+        ed.set_point(b, chars(from)).unwrap();
+        keys(&mut ed, "M-.");
+        assert_eq!(ed.current_buffer(), b);
+        assert_eq!(ed.buffer(b).unwrap().point(), chars(to), "{from:?}");
+    }
+    // A module within declares the name too: both are offered.
+    ed.set_point(b, chars("again = step") + "again = ".len())
+        .unwrap();
+    keys(&mut ed, "M-.");
+    assert!(ed.minibuffer().is_some(), "{:?}", ed.message());
+}

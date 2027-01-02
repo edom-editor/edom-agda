@@ -96,7 +96,9 @@ In `*Agda information*`, and in the goals panel (`agda-goals`):
 
 Without keys (`M-x`): `edom-agda-goals-panel` (show or hide the goals panel),
 `agda2-popup-menu-3` (the goal menu), `agda2-menu` (the Agda menu),
-`agda2-display-program-version`, `agda2-display-information-buffer`.
+`agda2-display-program-version`, `agda2-display-information-buffer`,
+`agda2-goto-definition-syntactic` (go to a definition without Agda, also in LambekD's `.lamd`
+files).
 
 The keys are on in Agda buffers only and work in every evil state; `g d` is normal
 state's. The full table is in [`docs/spec/packages/agda.md`](docs/spec/packages/agda.md),

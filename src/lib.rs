@@ -106,6 +106,13 @@ pub const AGDA_NORMAL_LAYER: &str = "agda/normal";
 pub const AGDA_PRECEDENCE: i32 = 150;
 /// Above evil's normal-state layer, whose `g d` it replaces in Agda buffers.
 pub const AGDA_NORMAL_PRECEDENCE: i32 = EVIL_STATE_PRECEDENCE + 10;
+/// The layer of the keys in a buffer of LambekD: `M-.` only (spec R94). Above its mode's
+/// and minor modes' keys, whichever is turned on first.
+pub const LAMD_LAYER: &str = "agda-lamd";
+/// Its keys for evil's normal state only (`g d`).
+pub const LAMD_NORMAL_LAYER: &str = "agda-lamd/normal";
+/// Above the evil-state keys of major modes (40 above evil's) and minor modes (50).
+const LAMD_NORMAL_PRECEDENCE: i32 = EVIL_STATE_PRECEDENCE + 55;
 /// The owner of the highlighting ranges.
 pub const AGDA_HIGHLIGHT_OWNER: &str = "agda";
 /// The owner of the goal ranges.
@@ -696,7 +703,7 @@ impl Agda for Ed<'_> {
         if agda_precise_site(self, buffer).is_some() {
             return agda_goto_definition_or_load(self, buffer, false);
         }
-        syntactic::agda_goto_syntactic(self, buffer)
+        syntactic::agda_goto_syntactic(self, buffer, syntactic::Asked::Agda)
     }
 
     fn agda_scanned(&self, buffer: BufferId) -> bool {
@@ -877,6 +884,9 @@ pub fn package() -> NativePackage {
         // Agda stops with the package (its state is dropped); its colours and goals go.
         disable: Some(|ed| {
             ed.agda_quit();
+            for buffer in syntactic::lamd_buffers(ed) {
+                syntactic::lamd_keys(ed, buffer, false);
+            }
             let buffers: Vec<BufferId> = agda_ref(ed).buffers.iter().copied().collect();
             for buffer in buffers {
                 ed.agda_remove_annotations(buffer);
@@ -890,10 +900,13 @@ pub fn package() -> NativePackage {
     }
 }
 
-/// The buffer's file is Agda's: agda2-mode's keys and input method.
+/// The buffer's file is Agda's: agda2-mode's keys and input method. One of LambekD, whose
+/// mode is another package's, is scanned for `agda2-goto-definition-syntactic` only (R94).
 fn file_mode(ed: &mut Ed, buffer: BufferId, path: &Path) {
     if is_agda_file(path) {
         agda_attach(ed, buffer);
+    } else if library::is_lamd_file(path) {
+        syntactic::lamd_syntactic_attach(ed, buffer);
     }
 }
 
@@ -946,6 +959,7 @@ fn enable(ed: &mut Ed) -> Result<(), WireError> {
 
     ed.add_hook::<event::BackgroundPoll>(agda_poll)?;
     ed.add_hook::<event::KillBuffer>(agda_forget)?;
+    ed.add_hook::<event::PostCommand>(syntactic::lamd_keys_back)?;
     ed.add_hook::<event::TrustChanged>(|ed| ed.agda_trust_changed())?;
     ed.provide::<service::BufferJob>(|ed, buffer| {
         ed.agda_progress(buffer).map(|text| ModeLineJob {
@@ -985,6 +999,8 @@ fn install(ed: &mut Ed) {
     const A: &str = AGDA_LAYER;
     ed.define_layer(AGDA_LAYER, AGDA_PRECEDENCE);
     ed.define_layer(AGDA_NORMAL_LAYER, AGDA_NORMAL_PRECEDENCE);
+    ed.define_layer(LAMD_LAYER, AGDA_PRECEDENCE);
+    ed.define_layer(LAMD_NORMAL_LAYER, LAMD_NORMAL_PRECEDENCE);
     // agda2-mode's name of the keymap (decision 0125).
     ed.alias_layer("agda2-mode-map", AGDA_LAYER);
 
@@ -1465,6 +1481,19 @@ fn install(ed: &mut Ed) {
         )
         .keys(&[(A, "M-."), (AGDA_NORMAL_LAYER, "g d")])
         .run(|ed, inv| ed.agda_goto_definition(inv.buffer, inv.prefix_arg.is_some())),
+    );
+    ed.define_command(
+        Command::new(
+            "agda2-goto-definition-syntactic",
+            // It opens the file the definition is in, as `find-file` does.
+            External,
+            "Go to the definition of the name at point in an Agda or LambekD (.lamd) file as \
+             the file and the modules it imports say, without loading it or asking Agda \
+             (several: pick one). An error when they do not say. M-, goes back.",
+            here!(),
+        )
+        .keys(&[(LAMD_LAYER, "M-."), (LAMD_NORMAL_LAYER, "g d")])
+        .run(|ed, inv| syntactic::agda_goto_syntactic(ed, inv.buffer, syntactic::Asked::Files)),
     );
     ed.define_command(
         Command::new(

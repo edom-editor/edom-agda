@@ -11,17 +11,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use edom_api::fs::FileAccess;
+use edom_api::fs::{FileAccess, FsErrorKind};
 use edom_api::progress::CancelToken;
 
 use crate::goals::FileKind;
 use crate::scan::{self, Decl, DeclKind, Directives, FileIndex, Import};
 
-/// The endings of Agda's source files, in the order Agda looks for them.
-const ENDINGS: [&str; 9] = [
+/// The endings of Agda's source files, in the order Agda looks for them, then LambekD's: a
+/// module of LambekD is the source Agda's file is printed from.
+const ENDINGS: [&str; 11] = [
     ".agda",
     ".lagda",
     ".lagda.md",
@@ -31,6 +33,8 @@ const ENDINGS: [&str; 9] = [
     ".lagda.typ",
     ".lagda.tree",
     ".lagda.forester",
+    ".agda.lamd",
+    ".lamd",
 ];
 
 /// The largest source file read (Agda's largest library files are a few hundred KB).
@@ -45,17 +49,49 @@ pub(crate) struct Cache {
     inner: Mutex<CacheInner>,
     /// Agda's data directory, as `agda --print-agda-data-dir` says, asked once.
     data_dir: OnceLock<Option<PathBuf>>,
+    /// How to ask for it.
+    ask: Mutex<Option<AskDataDir>>,
+}
+
+/// The scans of the files one scope is made of, as they were when it was asked for.
+type Scans = HashMap<PathBuf, Arc<FileIndex>>;
+
+/// Runs Agda for its data directory.
+type AskDataDir = Box<dyn FnOnce() -> Option<PathBuf> + Send>;
+
+/// The names in a directory.
+#[derive(Clone)]
+enum Listing {
+    Names(Arc<HashSet<String>>),
+    /// There is no such directory.
+    Absent,
+    /// Too long, or not to be listed: each name is asked for.
+    Unlisted,
 }
 
 #[derive(Default)]
 struct CacheInner {
     /// A file's scan, by its modification time and length when read.
     files: HashMap<PathBuf, (Option<i64>, u64, Arc<FileIndex>)>,
-    /// The roots modules are looked for under, by the directory of the importing file.
-    roots: HashMap<PathBuf, (Instant, Vec<PathBuf>)>,
-    /// Where a module is, by the roots' first entry and the module's name.
-    modules: HashMap<(PathBuf, String), (Instant, Option<PathBuf>)>,
+    /// The roots modules are looked for under, by the directory of the importing file, and
+    /// whether that file is LambekD's.
+    roots: HashMap<(PathBuf, bool), (Instant, Vec<PathBuf>)>,
+    /// The roots of a library file, with those it depends on.
+    libraries: HashMap<PathBuf, (Instant, Vec<PathBuf>)>,
+    /// The roots of Agda's own library.
+    builtin: Option<(Instant, Vec<PathBuf>)>,
+    /// The names in the directories looked in.
+    listings: HashMap<PathBuf, (Instant, Listing)>,
+    /// Where the directories below roots are, by root and path below it
+    /// ([`Cache::directory`]).
+    directories: HashMap<(PathBuf, PathBuf), (Instant, PathBuf)>,
 }
+
+/// The entries of a directory looked at to find modules and library files.
+const MAX_ENTRIES: usize = 10_000;
+
+/// The threads that read and scan files at once.
+const SCANNERS: usize = 8;
 
 fn lock(cache: &Cache) -> std::sync::MutexGuard<'_, CacheInner> {
     cache.inner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -125,24 +161,48 @@ fn lib_matches(name: &str, wanted: &str) -> bool {
         })
 }
 
+/// The `.agda-lib` file of `dir`, the first by name.
+fn lib_in(cache: &Cache, fs: &FileAccess, dir: &Path) -> Option<PathBuf> {
+    let Listing::Names(names) = cache.listing(fs, dir) else {
+        return None;
+    };
+    let name = names.iter().filter(|n| n.ends_with(".agda-lib")).min()?;
+    Some(dir.join(name))
+}
+
 /// The `.agda-lib` file of the nearest directory from `dir` upwards that has one.
-fn nearest_lib(fs: &FileAccess, dir: &Path) -> Option<PathBuf> {
-    let mut at = Some(dir);
-    while let Some(d) = at {
-        if let Ok(entries) = fs.list(d, 10_000) {
-            let mut libs: Vec<String> = entries
-                .into_iter()
-                .filter(|e| !e.is_dir && e.name.ends_with(".agda-lib"))
-                .map(|e| e.name)
-                .collect();
-            libs.sort();
-            if let Some(name) = libs.into_iter().next() {
-                return Some(d.join(name));
-            }
-        }
-        at = d.parent();
-    }
-    None
+fn nearest_lib(cache: &Cache, fs: &FileAccess, dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find_map(|d| lib_in(cache, fs, d))
+}
+
+/// The libraries beside library file `lib` (in the directories next to its own) that
+/// include its directory: they have its modules in scope next to their own, as a project of
+/// LambekD has, whose Agda library reads the folder of its LambekD files (R95).
+fn libs_beside(cache: &Cache, fs: &FileAccess, lib: &Path) -> Vec<PathBuf> {
+    let Some(own) = lib.parent() else {
+        return Vec::new();
+    };
+    let Some(above) = own.parent() else {
+        return Vec::new();
+    };
+    let Listing::Names(names) = cache.listing(fs, above) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = names.iter().map(|n| above.join(n)).collect();
+    dirs.sort();
+    dirs.iter()
+        .filter(|dir| *dir != own)
+        .filter_map(|dir| lib_in(cache, fs, dir))
+        .filter(|beside| {
+            let dir = beside.parent().unwrap_or(above);
+            read_text(fs, beside).is_some_and(|text| {
+                parse_lib(&text)
+                    .include
+                    .iter()
+                    .any(|include| edom_api::fs::normalize(&dir.join(include)) == own)
+            })
+        })
+        .collect()
 }
 
 /// The libraries Agda knows: the `.agda-lib` files its `libraries` files list.
@@ -253,6 +313,46 @@ fn builtin_roots(fs: &FileAccess, data_dir: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+/// How long this thread goes on alone before others help: what the cache holds takes less.
+const ALONE: Duration = Duration::from_micros(500);
+
+/// `f` of each of `items`, on up to [`SCANNERS`] threads, this one among them.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::with_capacity(items.len()));
+    let one = || {
+        let item = items.get(next.fetch_add(1, Ordering::Relaxed))?;
+        let value = f(item);
+        done.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(value);
+        Some(())
+    };
+    let start = Instant::now();
+    while start.elapsed() < ALONE && one().is_some() {}
+    let left = items.len().saturating_sub(next.load(Ordering::Relaxed));
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(SCANNERS)
+        .min(left);
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // A thread that cannot start leaves its share to the others.
+            let _ = std::thread::Builder::new()
+                .name("edom-agda-scan".to_owned())
+                .spawn_scoped(scope, || while one().is_some() {});
+        }
+        while one().is_some() {}
+    });
+    done.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `path` is a file of LambekD: its name ends in `.lamd`.
+pub(crate) fn is_lamd_file(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".lamd"))
+}
+
 /// The directory a file of module `module` is under, as its name says: `/x` for
 /// `/x/A/B.agda` of `A.B`.
 pub(crate) fn own_root(file: &Path, module: Option<&str>) -> Option<PathBuf> {
@@ -309,32 +409,123 @@ pub(crate) fn has_interface(fs: &FileAccess, file: &Path) -> bool {
 }
 
 impl Cache {
-    /// Ask once where Agda's data is (`ask`, run off the editor's thread), for
-    /// [`Cache::roots`]'s `Agda.Builtin.*` and `Agda.Primitive`.
-    pub(crate) fn learn_data_dir(&self, ask: impl FnOnce() -> Option<PathBuf>) {
-        self.data_dir.get_or_init(ask);
+    /// Have `ask` (run once, off the editor's thread, when [`Cache::data_dir`] is first
+    /// wanted) say where Agda's data is.
+    pub(crate) fn learn_data_dir(&self, ask: impl FnOnce() -> Option<PathBuf> + Send + 'static) {
+        if self.data_dir.get().is_none() {
+            let mut slot = self.ask.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.get_or_insert_with(|| Box::new(ask));
+        }
+    }
+
+    /// Agda's data directory, asked for now if it was not: whoever wants it meanwhile waits.
+    fn data_dir(&self) -> Option<&Path> {
+        self.data_dir
+            .get_or_init(|| {
+                let ask = self
+                    .ask
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                ask.and_then(|ask| ask())
+            })
+            .as_deref()
+    }
+
+    /// The roots of Agda's own library ([`builtin_roots`]), looked in last.
+    fn builtin_roots(&self, fs: &FileAccess) -> Vec<PathBuf> {
+        let data_dir = self.data_dir();
+        if let Some((at, roots)) = &lock(self).builtin {
+            if at.elapsed() < LIBRARY_TTL {
+                return roots.clone();
+            }
+        }
+        let roots = builtin_roots(fs, data_dir);
+        lock(self).builtin = Some((Instant::now(), roots.clone()));
+        roots
+    }
+
+    /// The names in `dir`, listed again after [`LIBRARY_TTL`].
+    fn listing(&self, fs: &FileAccess, dir: &Path) -> Listing {
+        if let Some((at, listing)) = lock(self).listings.get(dir) {
+            if at.elapsed() < LIBRARY_TTL {
+                return listing.clone();
+            }
+        }
+        let listing = match fs.list(dir, MAX_ENTRIES) {
+            Ok(entries) if entries.len() >= MAX_ENTRIES => Listing::Unlisted,
+            Ok(entries) => Listing::Names(Arc::new(entries.into_iter().map(|e| e.name).collect())),
+            Err(error) if error.kind == FsErrorKind::NotFound => Listing::Absent,
+            Err(_) => Listing::Unlisted,
+        };
+        lock(self)
+            .listings
+            .insert(dir.to_owned(), (Instant::now(), listing.clone()));
+        listing
+    }
+
+    /// The directory `below` of `root`: its own path when a link below the root leads to it (a
+    /// build directory's link to the sources), so that a file is found under the name it
+    /// has in the project; the root itself is named as the library names it.
+    fn directory(&self, fs: &FileAccess, root: &Path, below: &Path) -> PathBuf {
+        let key = (root.to_owned(), below.to_owned());
+        if let Some((at, dir)) = lock(self).directories.get(&key) {
+            if at.elapsed() < LIBRARY_TTL {
+                return dir.clone();
+            }
+        }
+        let plain = root.join(below);
+        let dir = match (fs.canonicalize(root), fs.canonicalize(&plain)) {
+            (Ok(root), Ok(real)) if real != root.join(below) => real,
+            _ => plain,
+        };
+        lock(self)
+            .directories
+            .insert(key, (Instant::now(), dir.clone()));
+        dir
+    }
+
+    /// The roots of library file `lib` and of those it depends on ([`lib_roots`]).
+    fn library_roots(&self, fs: &FileAccess, lib: &Path) -> Vec<PathBuf> {
+        if let Some((at, roots)) = lock(self).libraries.get(lib) {
+            if at.elapsed() < LIBRARY_TTL {
+                return roots.clone();
+            }
+        }
+        let mut roots = Vec::new();
+        lib_roots(fs, lib, &mut None, &mut HashSet::new(), &mut roots);
+        lock(self)
+            .libraries
+            .insert(lib.to_owned(), (Instant::now(), roots.clone()));
+        roots
     }
 
     /// The roots modules imported by `file` are looked for under: its own root, its
-    /// library's includes and its dependencies', and Agda's own library.
+    /// library's includes and its dependencies', and for a file of LambekD those of the
+    /// libraries beside it. Agda's own library comes after them ([`Cache::module_file`]).
     pub(crate) fn roots(&self, fs: &FileAccess, file: &Path, module: Option<&str>) -> Vec<PathBuf> {
         let dir = file.parent().unwrap_or(Path::new("/")).to_owned();
+        let lamd = is_lamd_file(file);
         let mut out: Vec<PathBuf> = own_root(file, module).into_iter().collect();
+        let key = (dir, lamd);
         let cached = lock(self)
             .roots
-            .get(&dir)
+            .get(&key)
             .filter(|(at, _)| at.elapsed() < LIBRARY_TTL)
             .map(|(_, roots)| roots.clone());
         let libs = cached.unwrap_or_else(|| {
             let mut roots = Vec::new();
-            if let Some(lib) = nearest_lib(fs, &dir) {
-                lib_roots(fs, &lib, &mut None, &mut HashSet::new(), &mut roots);
+            if let Some(lib) = nearest_lib(self, fs, &key.0) {
+                roots = self.library_roots(fs, &lib);
+                if lamd {
+                    for beside in libs_beside(self, fs, &lib) {
+                        roots.extend(self.library_roots(fs, &beside));
+                    }
+                }
             }
-            let data_dir = self.data_dir.get().cloned().flatten();
-            roots.extend(builtin_roots(fs, data_dir.as_deref()));
             lock(self)
                 .roots
-                .insert(dir.clone(), (Instant::now(), roots.clone()));
+                .insert(key.clone(), (Instant::now(), roots.clone()));
             roots
         });
         for root in libs {
@@ -343,43 +534,137 @@ impl Cache {
             }
         }
         if out.is_empty() {
-            out.push(dir);
+            out.push(key.0);
         }
         out
     }
 
-    /// The file of module `module` under `roots`, if there is one. A name that is no path
-    /// below a root ([`module_path`]) has none.
+    /// The file of module `module` under `roots`, else in Agda's own library, if there is
+    /// one. A name that is no path below a root ([`module_path`]) has none.
     pub(crate) fn module_file(
         &self,
         fs: &FileAccess,
         roots: &[PathBuf],
         module: &str,
     ) -> Option<PathBuf> {
-        let key = (
-            roots.first().cloned().unwrap_or_default(),
-            module.to_owned(),
-        );
-        if let Some((at, found)) = lock(self).modules.get(&key) {
-            if at.elapsed() < LIBRARY_TTL {
-                return found.clone();
+        // A name that would leave the roots (`import /etc/x`, a part `..`) is not found.
+        let relative = module_path(module)?;
+        let name = relative.file_name()?.to_str()?;
+        let below = relative.parent().unwrap_or(Path::new(""));
+        let under = |root: &PathBuf| {
+            // One listing of the directory says which of the endings there are. A name that
+            // is not ASCII may be written in another normal form on the disk, which only
+            // the file system can tell.
+            let dir = self.directory(fs, root, below);
+            let listing = match name.is_ascii() {
+                true => self.listing(fs, &dir),
+                false => Listing::Unlisted,
+            };
+            ENDINGS.iter().find_map(|ending| {
+                let name = format!("{name}{ending}");
+                match &listing {
+                    Listing::Absent => None,
+                    Listing::Names(names) => names.contains(&name).then(|| dir.join(name)),
+                    Listing::Unlisted => {
+                        let path = dir.join(name);
+                        fs.metadata(&path).is_ok().then_some(path)
+                    }
+                }
+            })
+        };
+        roots
+            .iter()
+            .find_map(under)
+            .or_else(|| self.builtin_roots(fs).iter().find_map(under))
+    }
+
+    /// Find and scan the files [`Scope::build`] will ask for, several at once: the imports of `own` (of `file`), and the public re-exports
+    /// of the opened ones down to [`REEXPORT_DEPTH`].
+    fn warm(
+        &self,
+        fs: &FileAccess,
+        file: &Path,
+        own: &FileIndex,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Scans {
+        std::thread::scope(|scope| {
+            // Agda says where its data is while the files are read.
+            if self.data_dir.get().is_none() {
+                let _ = std::thread::Builder::new()
+                    .name("edom-agda-data-dir".to_owned())
+                    .spawn_scoped(scope, || self.data_dir());
+            }
+            self.warm_files(fs, file, own, cancelled)
+        })
+    }
+
+    fn warm_files(
+        &self,
+        fs: &FileAccess,
+        file: &Path,
+        own: &FileIndex,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Scans {
+        /// An import to find: its module, where it is looked for, and whether what it
+        /// re-exports is followed.
+        struct Wanted {
+            module: String,
+            roots: Arc<Vec<PathBuf>>,
+            open: bool,
+        }
+        let roots = Arc::new(self.roots(fs, file, own.module.as_deref()));
+        let mut level: Vec<Wanted> = own
+            .imports
+            .iter()
+            .filter(|i| i.import)
+            .map(|i| Wanted {
+                module: i.module.clone(),
+                roots: roots.clone(),
+                open: i.open,
+            })
+            .collect();
+        let mut scans = Scans::new();
+        let mut followed: HashSet<PathBuf> = HashSet::from([file.to_owned()]);
+        for depth in 0..=REEXPORT_DEPTH {
+            let found = in_parallel(&level, |wanted| {
+                if cancelled() {
+                    return None;
+                }
+                let path = self.module_file(fs, &wanted.roots, &wanted.module)?;
+                let index = self.index(fs, &path)?;
+                let more = wanted.open && depth < REEXPORT_DEPTH;
+                let public = |i: &&Import| i.import && i.open && i.directives.public;
+                let inner: Vec<Wanted> = match more && index.imports.iter().any(|i| public(&i)) {
+                    true => {
+                        let roots = Arc::new(self.roots(fs, &path, index.module.as_deref()));
+                        index
+                            .imports
+                            .iter()
+                            .filter(public)
+                            .map(|i| Wanted {
+                                module: i.module.clone(),
+                                roots: roots.clone(),
+                                open: true,
+                            })
+                            .collect()
+                    }
+                    false => Vec::new(),
+                };
+                Some((path, index, inner))
+            });
+            level = Vec::new();
+            for (path, index, inner) in found.into_iter().flatten() {
+                scans.insert(path.clone(), index);
+                // Each file's re-exports once: an import reached again brings nothing new.
+                if !inner.is_empty() && followed.insert(path) {
+                    level.extend(inner);
+                }
+            }
+            if level.is_empty() {
+                break;
             }
         }
-        // A name that would leave the roots (`import /etc/x`, a part `..`) is not found.
-        let found = module_path(module).and_then(|relative| {
-            roots.iter().find_map(|root| {
-                ENDINGS.iter().find_map(|ending| {
-                    let mut name = relative.clone().into_os_string();
-                    name.push(ending);
-                    let path = root.join(name);
-                    fs.metadata(&path).is_ok().then_some(path)
-                })
-            })
-        });
-        lock(self)
-            .modules
-            .insert(key, (Instant::now(), found.clone()));
-        found
+        scans
     }
 
     /// The scan of the file at `path`, read again only when it changed.
@@ -469,6 +754,7 @@ const REEXPORT_DEPTH: usize = 3;
 fn reexports(
     cache: &Cache,
     fs: &FileAccess,
+    scans: &Scans,
     file: &Path,
     index: &Arc<FileIndex>,
     chain: &[Directives],
@@ -487,7 +773,9 @@ fn reexports(
         }
         let (path, found, prefix) = if inner.import {
             let path = cache.module_file(fs, &roots, &inner.module);
-            let found = path.as_deref().and_then(|f| cache.index(fs, f));
+            let found = path
+                .as_deref()
+                .and_then(|f| scans.get(f).cloned().or_else(|| cache.index(fs, f)));
             (path, found, Vec::new())
         } else {
             (
@@ -509,7 +797,9 @@ fn reexports(
             if chain.len() < REEXPORT_DEPTH && seen.insert(path.clone()) {
                 let mut deeper = vec![inner.directives.clone()];
                 deeper.extend(chain.iter().cloned());
-                reexports(cache, fs, &path, &found, &deeper, seen, sources, cancelled);
+                reexports(
+                    cache, fs, scans, &path, &found, &deeper, seen, sources, cancelled,
+                );
             }
         }
     }
@@ -560,15 +850,17 @@ impl Scope {
         own: Arc<FileIndex>,
         cancel: Option<&CancelToken>,
     ) -> Scope {
+        let cancelled = || cancel.is_some_and(CancelToken::is_cancelled);
+        let scans = cache.warm(fs, path, &own, &cancelled);
+        let index = |file: &Path| scans.get(file).cloned().or_else(|| cache.index(fs, file));
         let roots = cache.roots(fs, path, own.module.as_deref());
         let mut sources: Vec<Source> = Vec::new();
-        let cancelled = || cancel.is_some_and(CancelToken::is_cancelled);
         for import in own.imports.iter().filter(|i| i.import) {
             if cancelled() {
                 break;
             }
             let file = cache.module_file(fs, &roots, &import.module);
-            let index = file.as_deref().and_then(|f| cache.index(fs, f));
+            let index = file.as_deref().and_then(index);
             sources.push(Source {
                 module: import.module.clone(),
                 path: file.clone(),
@@ -584,6 +876,7 @@ impl Scope {
                 reexports(
                     cache,
                     fs,
+                    &scans,
                     &file,
                     &index,
                     &chain,
@@ -632,12 +925,19 @@ impl Scope {
 
     /// The source a module name written in the file is (an import's alias, or its name).
     fn module_source(&self, written: &str) -> Option<&Source> {
-        self.sources.iter().find(|s| {
-            s.import.import
-                && s.outer.is_empty()
-                && (s.import.alias.as_deref() == Some(written)
-                    || (s.import.alias.is_none() && s.module == written))
-        })
+        self.sources
+            .iter()
+            .find(|s| {
+                s.import.import
+                    && s.outer.is_empty()
+                    && s.import.alias.as_deref().unwrap_or(&s.module) == written
+            })
+            // `import A.B as C`: on that line, `A.B` is the module too.
+            .or_else(|| {
+                self.sources
+                    .iter()
+                    .find(|s| s.import.import && s.outer.is_empty() && s.module == written)
+            })
     }
 
     /// Where `written` (a word of the file, perhaps qualified: `M.x`) may be defined, best
@@ -697,6 +997,36 @@ impl Scope {
                 .collect()
         };
         let own = mine(true);
+        // A parameter of the module, data type or record the name is in, the innermost's,
+        // unless something in there is declared under that name (R97).
+        let param = |exact: bool| {
+            let at = at?;
+            let (param, (from, to)) = self
+                .own
+                .params
+                .iter()
+                .filter(|p| p.name == name || (!exact && scan::names(name, &p.name)))
+                .filter_map(|p| Some((p, p.within?)))
+                .filter(|(_, (from, to))| *from <= at && at < *to)
+                .min_by_key(|(_, (from, to))| to - from)?;
+            // In a module within, the same name may be another: both are offered.
+            let inside = own.iter().filter(|d| from <= d.start && d.start < to);
+            let (near, nested): (Vec<_>, Vec<_>) = inside.cloned().partition(|c| {
+                !self
+                    .own
+                    .decls
+                    .iter()
+                    .any(|d| d.start == c.start && !d.scope.is_empty())
+            });
+            near.is_empty().then(|| {
+                let mut found = vec![candidate(param, &self.path)];
+                found.extend(nested);
+                found
+            })
+        };
+        if let Some(param) = param(true) {
+            return param;
+        }
         if !own.is_empty() {
             return own;
         }
@@ -729,6 +1059,9 @@ impl Scope {
         }
         if !theirs.is_empty() {
             return theirs;
+        }
+        if let Some(param) = param(false) {
+            return param;
         }
         let own = mine(false);
         if !own.is_empty() {

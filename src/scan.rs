@@ -428,6 +428,9 @@ pub(crate) struct Import {
 /// What a file declares and imports.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FileIndex {
+    /// The parameters of its modules, data types and records, each with the characters it is
+    /// in scope in (`within`). No declarations: nothing is exported or coloured by them.
+    pub(crate) params: Vec<Decl>,
     /// The top module's name (`module A.B.C where`), if it says.
     pub(crate) module: Option<String>,
     pub(crate) decls: Vec<Decl>,
@@ -542,7 +545,91 @@ pub(crate) fn scan_tokens(chars: &[char], tokens: &[Token]) -> FileIndex {
     for decl in &mut index.decls {
         decl.within = decl.local.map(|l| locals[l]);
     }
+    index.params = params(chars, &line_starts, tokens, index.module.as_deref());
     index
+}
+
+/// The parameters in the headers of modules (`own` is the file's own), data types and
+/// records: the names before a `:` in a bracket (`{A B : Set}`), or alone in one (`{ℓ}`).
+fn params(chars: &[char], line_starts: &[usize], tokens: &[Token], own: Option<&str>) -> Vec<Decl> {
+    let mut out = Vec::new();
+    let begins_line = |i: usize| i == 0 || tokens[i - 1].line != tokens[i].line;
+    let mut own = own;
+    for (i, head) in tokens.iter().enumerate() {
+        if head.punct || !matches!(head.text.as_str(), "module" | "data" | "record") {
+            continue;
+        }
+        let declares = begins_line(i)
+            || matches!(
+                tokens[i - 1].text.as_str(),
+                "private" | "abstract" | "instance" | "mutual" | "opaque" | "where"
+            );
+        let Some(name) = tokens.get(i + 1).filter(|n| declares && !n.punct) else {
+            continue;
+        };
+        // What the file's own module holds need not be to the right of it.
+        let top = head.text == "module" && head.col == 0 && own == Some(name.text.as_str());
+        if top {
+            own = None;
+        }
+        let after = |k: usize| !top && begins_line(k) && tokens[k].col <= head.col;
+        let ends = (i + 1..tokens.len())
+            .find(|k| after(*k))
+            .map_or(chars.len(), |k| tokens[k].start);
+        let mut depth = 0usize;
+        // The names of the bracket being read, until its `:`.
+        let mut names: Option<Vec<&Token>> = None;
+        let mut k = i + 2;
+        while k < tokens.len() && !after(k) {
+            let t = &tokens[k];
+            let (mut bound, mut word) = (false, false);
+            match t.text.as_str() {
+                "(" | "{" | "⦃" if t.punct => {
+                    // `{{x : A}}` is one bracket.
+                    let doubled = depth == 1
+                        && t.text == "{"
+                        && tokens[k - 1].text == "{"
+                        && tokens[k - 1].end == t.start;
+                    names = (depth == 0 || doubled).then(Vec::new);
+                    depth += 1;
+                }
+                ")" | "}" | "⦄" if t.punct => {
+                    bound = true;
+                    depth = depth.saturating_sub(1);
+                }
+                ":" if !t.punct && depth > 0 => bound = true,
+                "where" | "=" | ":" if depth == 0 && !t.punct => break,
+                _ => word = true,
+            }
+            if bound {
+                for n in names.take().unwrap_or_default() {
+                    let line_start = line_starts.get(n.line as usize).copied().unwrap_or(0);
+                    out.push(Decl {
+                        name: n.text.clone(),
+                        kind: DeclKind::Generalizable,
+                        start: n.start,
+                        end: n.end,
+                        line: n.line,
+                        col16: col16(chars, line_start, n.start),
+                        scope: Vec::new(),
+                        private: true,
+                        alias_of: None,
+                        within: Some((head.start, ends)),
+                        local: None,
+                    });
+                }
+            } else if word {
+                // `(@0 x : A)`, `(.x : A)`: what is no name is passed over.
+                if let Some(names) = names.as_mut().filter(|_| !t.punct && is_name(&t.text)) {
+                    if !t.text.starts_with('@') {
+                        names.push(t);
+                    }
+                }
+            }
+            k += 1;
+        }
+    }
+    out
 }
 
 /// Scan the declaration that starts at `tokens[at]` (its line ends at `end`). Returns
@@ -893,6 +980,42 @@ pub(crate) fn names(written: &str, declared: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: packages/agda#R97
+    #[test]
+    fn the_parameters_of_modules_and_types_are_in_scope_in_them() {
+        let text = "open import X using (module Y)\n\nmodule Own {ℓ : Level}\n  (A B : Set ℓ) (f : (x : A) → B) where\n\n\
+                    y = f\n\nmodule _ {{i : I}} {j} where\n  z = i\n\nmodule N (q : Q) = Y q\nr = f\n\
+                    data D (P : Set) : (n : N) → Set where\n  c : P → D P\nrecord R (S : Set) : Set where\n  field s : S\n\
+                    w = record\n  { s = z }\n";
+        let index = scan(text, FileKind::of("Own.agda"));
+        let chars: Vec<char> = text.chars().collect();
+        let held = |name: &str| -> String {
+            let found: Vec<&Decl> = index.params.iter().filter(|p| p.name == name).collect();
+            assert_eq!(found.len(), 1, "{name}: {:?}", index.params);
+            assert_eq!(
+                chars[found[0].start..found[0].end]
+                    .iter()
+                    .collect::<String>(),
+                name
+            );
+            let (from, to) = found[0].within.unwrap();
+            chars[from..to].iter().collect()
+        };
+        for name in ["ℓ", "A", "B", "f"] {
+            assert!(held(name).ends_with("{ s = z }\n"), "{name}");
+        }
+        for name in ["i", "j"] {
+            assert_eq!(held(name), "module _ {{i : I}} {j} where\n  z = i\n\n");
+        }
+        assert_eq!(held("q"), "module N (q : Q) = Y q\n");
+        assert_eq!(
+            held("P"),
+            "data D (P : Set) : (n : N) → Set where\n  c : P → D P\n"
+        );
+        assert_eq!(held("S"), "record R (S : Set) : Set where\n  field s : S\n");
+        assert_eq!(index.params.len(), 9, "{:?}", index.params);
+    }
 
     fn decls(text: &str) -> Vec<(String, DeclKind, Vec<String>, bool)> {
         scan(text, FileKind::Plain)

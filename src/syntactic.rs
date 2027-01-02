@@ -42,12 +42,111 @@ const SETTLE: Duration = Duration::from_millis(150);
 /// A buffer whose text is longer than this, in bytes, is not scanned (spec R35).
 pub(crate) const MAX_SCAN_TEXT: usize = 8 * 1024 * 1024;
 
-/// What `g d` says when the scan found nothing (spec R27), or there is none (R35).
-fn not_found(word: &str) -> WireError {
-    agda_error(format!(
-        "No definition of {word} found without loading; C-c C-l loads the file, and then g d \
-         asks Agda"
-    ))
+/// Which command asked, for what it says when the scan found nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// `g d` in an Agda buffer, where a load can find more (spec R27).
+    Agda,
+    /// `agda2-goto-definition-syntactic`, whose caller may know more (spec R93).
+    Files,
+}
+
+/// What is said when the scan found nothing, or there is none (R35).
+fn not_found(asked: Asked, word: &str) -> WireError {
+    agda_error(match asked {
+        Asked::Agda => format!(
+            "No definition of {word} found without loading; C-c C-l loads the file, and then \
+             g d asks Agda"
+        ),
+        Asked::Files => format!("No definition of {word} found in the file and what it imports"),
+    })
+}
+
+/// The command that goes on where the scans of a LambekD file find nothing, if there is one:
+/// the LambekD package's, which runs the project's tools (spec R95).
+const LAMD_GOTO: &str = "lamd-goto-definition";
+
+/// The scans of `buffer` say nothing (`error`): in a buffer of LambekD [`LAMD_GOTO`] goes on
+/// for `principal`, who asked; else, and for a guarded principal, `error` is the answer. A
+/// command of Lisp runs as the rest of the key while the key's command runs (`in_command`).
+/// After it, when the scan ended later, none can be run from here: the keys of this package
+/// go out of the way until point moves, so that the same key again runs the one LambekD's
+/// mode binds, and the error says so.
+fn agda_nothing_found(
+    ed: &mut Ed,
+    buffer: BufferId,
+    principal: edom_api::principal::Principal,
+    error: WireError,
+    in_command: bool,
+) -> Result<(), WireError> {
+    let lamd = agda_ref(ed)
+        .syntactic
+        .known
+        .get(&buffer)
+        .is_some_and(|k| k.goto_only);
+    if !lamd || principal.is_guarded() || ed.command(LAMD_GOTO).is_none() {
+        return Err(error);
+    }
+    let outcome = ed.run_command_as(principal, LAMD_GOTO, None, Vec::new());
+    // The package API gives the outcome's type no name: its variant is read as it is shown.
+    let outcome = format!("{outcome:?}");
+    if outcome.starts_with("Ran") {
+        return Ok(());
+    }
+    if outcome.starts_with("Failed") {
+        // What it said is the answer.
+        let said = ed.message().unwrap_or_default().to_owned();
+        return Err(agda_error(said));
+    }
+    if in_command {
+        return ed.then_run_lisp(LAMD_GOTO, Vec::new());
+    }
+    let Some(at) = ed.buffer(buffer).map(|b| (b.point(), b.content_state())) else {
+        return Err(error);
+    };
+    if let Some(known) = agda_mut(ed).syntactic.known.get_mut(&buffer) {
+        known.yielded = Some(at);
+    }
+    lamd_keys(ed, buffer, false);
+    Err(agda_error(format!(
+        "{}; the same key again asks LambekD",
+        error.message
+    )))
+}
+
+/// Turn the keys of a LambekD buffer (spec R94) on or off.
+pub(crate) fn lamd_keys(ed: &mut Ed, buffer: BufferId, on: bool) {
+    for layer in [crate::LAMD_LAYER, crate::LAMD_NORMAL_LAYER] {
+        let _ = ed.set_layer_enabled_in(layer, buffer, on);
+    }
+}
+
+/// After a command: the keys that went out of the way in a LambekD buffer
+/// ([`agda_nothing_found`]) are back once point or the text is another.
+pub(crate) fn lamd_keys_back(ed: &mut Ed) {
+    let moved: Vec<BufferId> = agda_ref(ed)
+        .syntactic
+        .known
+        .iter()
+        .filter(|(buffer, known)| {
+            let now = ed.buffer(**buffer).map(|b| (b.point(), b.content_state()));
+            known.yielded.is_some() && known.yielded != now
+        })
+        .map(|(buffer, _)| *buffer)
+        .collect();
+    for buffer in moved {
+        if let Some(known) = agda_mut(ed).syntactic.known.get_mut(&buffer) {
+            known.yielded = None;
+        }
+        lamd_keys(ed, buffer, true);
+    }
+}
+
+/// The LambekD buffers, whose keys go with the package.
+pub(crate) fn lamd_buffers(ed: &Ed) -> Vec<BufferId> {
+    let known = &agda_ref(ed).syntactic.known;
+    let lamd = known.iter().filter(|(_, k)| k.goto_only);
+    lamd.map(|(buffer, _)| *buffer).collect()
 }
 
 /// What `g d` says when the scan it waited for failed (spec R36).
@@ -109,6 +208,9 @@ struct GotoAsk {
     point: usize,
     state: Option<usize>,
     words: Vec<String>,
+    asked: Asked,
+    /// Who asked.
+    principal: edom_api::principal::Principal,
     reporter: ProgressReporter,
 }
 
@@ -123,6 +225,11 @@ struct Known {
     latest: Arc<AtomicU64>,
     /// Agda's highlighting colours it (its syntactic colours are gone).
     agda: bool,
+    /// Scanned for `agda2-goto-definition-syntactic` only, never coloured: a buffer of
+    /// LambekD (spec R94).
+    goto_only: bool,
+    /// Point and content where nothing was found and the keys went out of the way.
+    yielded: Option<(usize, Option<usize>)>,
     /// The content Agda's highlighting was made for.
     highlighted: Option<Option<usize>>,
 }
@@ -309,7 +416,8 @@ fn run(job: Job, cache: &Cache, fs: &edom_api::fs::FileAccess) -> Done {
             return Done::Stale { buffer: job.buffer };
         }
     }
-    cache.learn_data_dir(|| data_dir(&job.processes, &job.program));
+    let (processes, program) = (job.processes.clone(), job.program.clone());
+    cache.learn_data_dir(move || data_dir(&processes, &program));
     let name = job
         .path
         .file_name()
@@ -354,6 +462,13 @@ fn guarded(buffer: BufferId, goto: Option<GotoAsk>, scan: impl FnOnce() -> Done)
 /// A buffer of an Agda file to scan.
 pub(crate) fn agda_syntactic_attach(ed: &mut Ed, buffer: BufferId) {
     agda_mut(ed).syntactic.known.entry(buffer).or_default();
+}
+
+/// A buffer of a LambekD file to scan, which is no Agda buffer otherwise (spec R94).
+pub(crate) fn lamd_syntactic_attach(ed: &mut Ed, buffer: BufferId) {
+    let known = &mut agda_mut(ed).syntactic.known;
+    known.entry(buffer).or_default().goto_only = true;
+    lamd_keys(ed, buffer, true);
 }
 
 pub(crate) fn agda_syntactic_forget(ed: &mut Ed, buffer: BufferId) {
@@ -438,8 +553,19 @@ pub(crate) fn agda_scanned(ed: &Ed, buffer: BufferId) -> bool {
         .is_some_and(|(s, _)| Some(*s) == state)
 }
 
-/// `g d` without Agda: go to where the name at point is defined, as the scans say.
-pub(crate) fn agda_goto_syntactic(ed: &mut Ed, buffer: BufferId) -> Result<(), WireError> {
+/// `g d` without Agda: go to where the name at point is defined, as the scans say. Fails
+/// when they say nothing; with no scan of the text as it is yet, goes (or says so) when it
+/// is done.
+pub(crate) fn agda_goto_syntactic(
+    ed: &mut Ed,
+    buffer: BufferId,
+    asked: Asked,
+) -> Result<(), WireError> {
+    if !agda_ref(ed).syntactic.known.contains_key(&buffer) {
+        return Err(agda_error(
+            "This buffer does not visit a file of Agda or LambekD",
+        ));
+    }
     let leaf = ed.buf(buffer)?;
     let (point, state) = (leaf.point(), leaf.content_state());
     let too_big = leaf.rope().len_bytes() > MAX_SCAN_TEXT;
@@ -456,11 +582,16 @@ pub(crate) fn agda_goto_syntactic(ed: &mut Ed, buffer: BufferId) -> Result<(), W
         .map(|(_, scope)| scope);
     if let Some(scope) = scope {
         let (word, found) = lookup_first(&scope, &words, point);
-        return agda_go_to_found(ed, &word, &scope, found);
+        if found.is_empty() {
+            let principal = ed.principal();
+            return agda_nothing_found(ed, buffer, principal, not_found(asked, &word), true);
+        }
+        return agda_go_to_found(ed, asked, &word, &scope, found);
     }
     if too_big {
         // Never scanned (spec R35).
-        return Err(not_found(&words[0]));
+        let principal = ed.principal();
+        return agda_nothing_found(ed, buffer, principal, not_found(asked, &words[0]), true);
     }
     if let Some(earlier) = agda_mut(ed).syntactic.goto.take() {
         earlier.reporter.token().cancel();
@@ -473,6 +604,8 @@ pub(crate) fn agda_goto_syntactic(ed: &mut Ed, buffer: BufferId) -> Result<(), W
         point,
         state,
         words,
+        asked,
+        principal: ed.principal(),
         reporter,
     };
     agda_mut(ed).syntactic.goto = Some(ask.clone());
@@ -509,7 +642,7 @@ fn agda_scan_start(ed: &mut Ed, buffer: BufferId, settle: bool, goto: Option<Got
     let Some(known) = syntactic.known.get(&buffer) else {
         return false;
     };
-    let colour = !known.agda;
+    let colour = !known.agda && !known.goto_only;
     let latest = known.latest.clone();
     let cache = syntactic.cache.clone();
     let fs = ed.files().clone();
@@ -569,7 +702,18 @@ fn agda_scan_done(ed: &mut Ed, done: Done) -> bool {
             if wanted {
                 agda_mut(ed).syntactic.goto = None;
                 let word = ask.words.first().cloned().unwrap_or_default();
-                ed.set_message(scan_failed(&word));
+                let error = agda_error(scan_failed(&word));
+                let here = ed.main_buffer() == ask.buffer
+                    && ed
+                        .buffer(ask.buffer)
+                        .is_some_and(|b| b.point() == ask.point);
+                let outcome = match here {
+                    true => agda_nothing_found(ed, ask.buffer, ask.principal, error, false),
+                    false => Err(error),
+                };
+                if let Err(error) = outcome {
+                    ed.set_message(error.message);
+                }
             }
             wanted
         }
@@ -638,7 +782,14 @@ fn agda_scan_done(ed: &mut Ed, done: Done) -> bool {
             if ed.main_buffer() != ask.buffer || point != ask.point || ask.reporter.is_cancelled() {
                 return false;
             }
-            if let Err(error) = agda_go_to_found(ed, &word, &scope, found) {
+            let outcome = match found.is_empty() {
+                true => {
+                    let error = not_found(ask.asked, &word);
+                    agda_nothing_found(ed, ask.buffer, ask.principal, error, false)
+                }
+                false => agda_go_to_found(ed, ask.asked, &word, &scope, found),
+            };
+            if let Err(error) = outcome {
                 ed.set_message(error.message);
             }
             true
@@ -656,12 +807,13 @@ fn agda_apply_colours(ed: &mut Ed, buffer: BufferId, colours: Vec<Colour>) {
 
 fn agda_go_to_found(
     ed: &mut Ed,
+    asked: Asked,
     word: &str,
     scope: &Scope,
     found: Vec<Candidate>,
 ) -> Result<(), WireError> {
     match found.as_slice() {
-        [] => Err(not_found(word)),
+        [] => Err(not_found(asked, word)),
         [one] => {
             ed.remember_jump();
             let target = ed.open_file(&one.path)?;

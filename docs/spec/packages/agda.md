@@ -387,7 +387,7 @@ Totals: 7 provided, 3 hard-coded, 4 out (rows; the functions of R63 and R64 besi
   s at most; a nix Agda's is in the store), then `$AGDA_DIR/share/VERSION/lib/prim`, newest
   version first; with none, the
   file's directory. Module `A.B` is `A/B` with the first ending (`.agda`, `.lagda`,
-  `.lagda.md`, ...) that exists, under the first root that has one. A file's scan is reused
+  `.lagda.md`, ..., then R94's) that exists, under the first root that has one. A file's scan is reused
   while its modification time and length are unchanged; roots and module locations for 20
   seconds.
 - **R33.** An opened import's `public` re-exports MUST be followed at most 3 modules down,
@@ -770,6 +770,37 @@ Totals: 7 provided, 3 hard-coded, 4 out (rows; the functions of R63 and R64 besi
   is kept whole, so appended text (R46) and an opened section are Agda's. Nothing folded,
   the buffer is Agda's text byte for byte (R18). Outside a section: `agda-error` `No section
   here`.
+- **R93.** `agda2-goto-definition-syntactic` (effect `external`, as `find-file`'s: it opens
+  a file) MUST go to the definition of the name at point as the scan says (R28, R29, R32 to
+  R37), whatever Agda's highlighting says, and never load the file. With a scan of the text
+  as it is it answers within the command; without one it goes when the scan is done. Nothing
+  found is `agda-error` `No definition of NAME found in the file and what it imports`, an
+  error of the command in the first case and the echo area's message in the second. In a
+  buffer of neither Agda nor LambekD it fails with `This buffer does not visit a file of Agda
+  or LambekD`.
+- **R94.** A buffer visiting a file whose name ends in `.lamd` MUST be scanned when it opens
+  and after edits, as an Agda buffer is (R30), for R93 only: no input method, colours, Agda
+  process or `agda2-*` state, and no keys but `M-.` and, in evil's normal state, `g d`, both
+  `agda2-goto-definition-syntactic`, above the keys of the buffer's major and minor modes
+  whenever these are turned on. A module MAY be a file ending in `.agda.lamd` or `.lamd`,
+  looked for after Agda's endings under each root. For a file of LambekD the roots also hold,
+  after its library's, those of the libraries in the directories beside its library's whose
+  `include` names that directory.
+- **R95.** In such a buffer, where R93 would say that nothing was found, that the scan failed
+  or that the text is too big, and point is still where it was asked, the command
+  `lamd-goto-definition` MUST run instead if it is defined, for whoever asked, if that is not
+  a guarded principal. A command of Lisp runs as the rest of the key (`Ed::then_run_lisp`)
+  where the scan was done before it; where the scan ended after the key's command none can be
+  run: then R94's keys go out of the way in the buffer until a command ends with point or the
+  text changed, so that the same key again runs what the buffer's mode binds to it, and the
+  error ends in `; the same key again asks LambekD`.
+- **R96.** The files a scan reads SHOULD be read and scanned on up to 8 threads. A directory
+  below a root that a link leads to is named by its own path.
+- **R97.** A parameter in the header of a module (the file's own too), a data type or a record
+  is found by `g d` without loading where it is in scope: in that header and block, the
+  innermost first, unless the block declares the name itself; where a module within it does,
+  both are offered. It is no declaration of the
+  file's: nothing importing the file sees it, and it has no colour of its own.
 
 ## 5. State and persistence
 
@@ -955,6 +986,11 @@ Tests in `tests/agda.rs` (T), `tests/faces.rs` (F), unit tests in
 | R90 | R `rich_messages_are_asked_of_ragda_only_unless_set`, `ragdas_rich_messages_are_drawn_by_kind_with_mismatches_and_folding_sections` |
 | R91 | R `ragdas_rich_messages_are_drawn_by_kind_with_mismatches_and_folding_sections` (the session recorded from ragda with `--rich-messages`); U `info.rs::ragdas_rich_aspects_take_a_heading_a_goal_and_a_mismatch_face` |
 | R92 | R `ragdas_rich_messages_are_drawn_by_kind_with_mismatches_and_folding_sections`; U `sections.rs::a_folded_section_keeps_its_heading_line_and_moves_what_follows`; the panel's folds and `No section here` unchecked |
+| R93 | G `a_lamd_name_is_found_in_the_files`, `a_lamd_name_not_found_runs_the_lamd_command` |
+| R94 | G `a_lamd_name_is_found_in_the_files`, `the_keys_in_a_lamd_buffer_are_two`; the libraries beside unchecked |
+| R95 | G `a_lamd_name_not_found_runs_the_lamd_command`, `the_same_key_again_runs_lamds_own_command_of_lisp`; a failed scan and a text too big unchecked |
+| R96 | unchecked |
+| R97 | `src/scan.rs::tests::the_parameters_of_modules_and_types_are_in_scope_in_them`, G `a_modules_parameter_is_found_without_loading`, `a_parameter_of_the_files_module_is_found_without_loading` |
 | P1 | unchecked |
 | P2 | unchecked |
 | P3 | unchecked |
